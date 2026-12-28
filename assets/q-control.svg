@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+ <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#272D37"/><stop offset="1" stop-color="#11151C"/></linearGradient>
+ <linearGradient id="metal" x1="0" y1="0" x2="0.9" y2="1"><stop stop-color="#FFF8E9"/><stop offset="1" stop-color="#BBC4D3"/></linearGradient>
+</defs>
+<rect x="36" y="36" width="952" height="952" rx="226" fill="url(#bg)" stroke="#323C4B" stroke-width="3"/>
+<g fill="none" stroke="url(#metal)" stroke-width="75" stroke-linecap="round" stroke-linejoin="round">
+ <path d="M512 190 C679 190 786 327 786 501 C786 682 666 816 512 816 C345 816 238 678 238 501 C238 327 345 190 512 190 Z"/>
+ <path d="M616 652 L804 842"/>
+</g>
+<path d="M512 230 L512 351" fill="none" stroke="#E8EDF2" stroke-width="29" stroke-linecap="round"/>
+<rect x="492" y="346" width="40" height="88" rx="20" fill="#D9AE6B"/>
+<g fill="#D9AE6B">
+ <rect x="270" y="401" width="43" height="49" rx="16"/>
+ <rect x="270" y="476" width="43" height="49" rx="16"/>
+ <rect x="270" y="551" width="43" height="49" rx="16"/>
+</g>
+</svg>

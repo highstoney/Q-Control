@@ -1,0 +1,10 @@
+/target/
+/profiles/
+*.log
+*.bak
+*.pem
+*.key
+.env
+.env.*
+update.json
+autosave.json
