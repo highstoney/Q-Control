@@ -14,8 +14,12 @@ requiring Windows or iCUE.
 
 ## Features
 
-- Twelve configurable side buttons and an optional DPI button mapping.
-- Up to twelve named shortcut groups, each with its own side-zone color.
+- Twelve configurable side buttons and a dedicated DPI group selector.
+- Cluster 1 provides twelve named shortcut groups, each with its own side-zone color.
+- Refined native interface with the original Q-Control icon, clearer group names,
+  accessible controls and light/dark theme choices. Twelve distinct
+  navigation colors differentiate groups; Main keeps red. These UI accents do
+  not overwrite your device lighting colors.
 - Temporary layers, profiles, key combinations, shortcuts, and macros.
 - Searchable action picker, media controls, application launch actions, and
   app-specific microphone controls for Discord and ChatGPT (where supported).
@@ -59,9 +63,21 @@ The app can run with detection disabled using `q-control --no-detect`.
 
 1. Plug in or wake your Scimitar. Verify the device status.
 2. Select a side button and pick an action.
-3. Choose or add a group, and configure its lighting.
+3. Choose any of the twelve groups, rename it if desired, and configure its lighting.
 4. Save an Advanced color override and preview the shared side zone.
 5. Your settings are saved locally; the app can stay running in the tray.
+
+### Group shortcuts
+
+- Tap DPI once, then press B1–B12 within three seconds to select that group.
+- Alternatively, hold DPI and press a side button for immediate group selection.
+- Hold DPI alone for three seconds to show your current group's name and number.
+- Tap DPI again while selection is armed, press Escape in the group editor, or wait
+  for the timeout to cancel. Selection gestures do not emit button mappings.
+
+Previous group records are retained; new group slots initially have no bindings.
+The legacy DPI-button assignment is retained in the profile format but DPI is
+reserved for the group selector. Group selection does not modify the logo color.
 
 ## Safety and privacy
 

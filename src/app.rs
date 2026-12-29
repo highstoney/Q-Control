@@ -123,13 +123,13 @@ impl ThemeName {
         match this {
             ThemeName::System => unreachable!("System resolves to a concrete theme"),
             ThemeName::IvoryAtelier => Palette {
-                bg: Color32::from_rgb(0xF6, 0xF1, 0xE7),
-                panel: Color32::from_rgb(0xEF, 0xE7, 0xD8),
-                surface: Color32::from_rgb(0xFF, 0xFD, 0xF8),
-                surface_alt: Color32::from_rgb(0xE4, 0xD9, 0xC6),
+                bg: Color32::from_rgb(0xF5, 0xF2, 0xEC),
+                panel: Color32::from_rgb(0xF0, 0xEC, 0xE5),
+                surface: Color32::from_rgb(0xFF, 0xFD, 0xFA),
+                surface_alt: Color32::from_rgb(0xE4, 0xDD, 0xD1),
                 text_dim: Color32::from_rgb(0x7C, 0x71, 0x5F),
-                accent: Color32::from_rgb(0xC8, 0x55, 0x3D),
-                accent_dark: Color32::from_rgb(0x9E, 0x3B, 0x29),
+                accent: Color32::from_rgb(0x8B, 0x56, 0x3A),
+                accent_dark: Color32::from_rgb(0x70, 0x42, 0x2C),
                 primary: Color32::from_rgb(0x8C, 0x6B, 0x2F),
                 primary_dark: Color32::from_rgb(0x6B, 0x4F, 0x1E),
                 ink: Color32::from_rgb(0x2A, 0x24, 0x1C),
@@ -332,7 +332,7 @@ fn system_prefers_dark() -> bool {
 }
 
 const TAP_FLASH: Duration = Duration::from_millis(320);
-const TILE_HEIGHT: f32 = 54.0;
+const TILE_HEIGHT: f32 = 46.0;
 const SIDE_COLUMN: f32 = 344.0;
 
 /// Discoverable presets for the editor's action picker. Selecting one fills
@@ -418,7 +418,7 @@ const ACTION_PRESETS: &[(&str, &[&str])] = &[
             "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
         ],
     ),
-    ("Groups", &["Group:Next", "Group:Prev", "Group:1", "Group:2", "Group:3"]),
+    ("Groups", &["Group:Next", "Group:Prev", "Group:1", "Group:2", "Group:3", "Group:4", "Group:5", "Group:6", "Group:7", "Group:8", "Group:9", "Group:10", "Group:11", "Group:12"]),
     (
         "Layers",
         &[
@@ -529,6 +529,7 @@ pub struct UiLayout {
     /// All / Bound / Open / Conflicts filter chips.
     pub filter_buttons: [Option<egui::Rect>; 4],
     pub group_buttons: [Option<egui::Rect>; MAX_GROUPS],
+    pub group_labels:Vec<String>,
     pub add_group_button: Option<egui::Rect>,
     pub layer_buttons: [Option<egui::Rect>; LAYER_COUNT],
     /// Layer whose mappings are being previewed by holding its chip.
@@ -586,6 +587,7 @@ impl Default for UiLayout {
             view_buttons: [None; 2],
             filter_buttons: [None; 4],
             group_buttons: [None; MAX_GROUPS],
+            group_labels:Vec::new(),
             add_group_button: None,
             layer_buttons: [None; LAYER_COUNT],
             peek_layer: None,
@@ -698,6 +700,7 @@ pub struct QControlApp {
     group_rename_draft: String,
     layout: UiLayout,
     themed: bool,
+    brand_logo: Option<egui::TextureHandle>,
     /// Held state from the previous frame, for press-to-select.
     last_held: [bool; CONTROL_COUNT],
     /// Tray/IPC actions waiting to be handled (drained every frame).
@@ -709,6 +712,8 @@ pub struct QControlApp {
     start_hidden_resolved: bool,
     pending_show: bool,
     tray_note_shown: bool,
+    group_osd_seen:u64,
+    group_osd_tx:Option<mpsc::SyncSender<String>>,
     update_dialog: Option<UpdateDialog>,
     update_rx: Option<mpsc::Receiver<Result<String, String>>>,
     update_running: bool,
@@ -779,6 +784,7 @@ impl QControlApp {
             group_rename_draft: String::new(),
             layout: UiLayout::default(),
             themed: false,
+            brand_logo: None,
             last_held: [false; CONTROL_COUNT],
             tray_rx: None,
             tray_shared: TrayShared::new(),
@@ -788,6 +794,8 @@ impl QControlApp {
             start_hidden_resolved: false,
             pending_show: false,
             tray_note_shown: false,
+            group_osd_seen:0,
+            group_osd_tx:None,
             update_dialog: None,
             update_rx: None,
             update_running: false,
@@ -1012,6 +1020,7 @@ impl QControlApp {
 
     /// Display the action the button actually performs for a global cycle override.
     pub fn tile_label(&self, index: usize) -> String {
+        if index == DPI_CONTROL { return "Group selector".into(); }
         if self.core.profile().cycle_control == Some(index) { return "Switch groups".into(); }
         self.mapping(index)
             .map(|a| a.short_label())
@@ -1312,8 +1321,9 @@ impl QControlApp {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    self.brand_mark(ui,30.0);
                     ui.label(
-                        RichText::new("Q Control")
+                        RichText::new("Q-Control")
                             .size(16.0)
                             .strong()
                             .color(pal().ink),
@@ -1400,34 +1410,30 @@ impl QControlApp {
         }
     }
 
+    fn brand_mark(&mut self, ui: &mut egui::Ui, size: f32) {
+        if self.brand_logo.is_none() {
+            if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/q-control.png")) {
+                let image=egui::ColorImage::from_rgba_unmultiplied([icon.width as usize,icon.height as usize],&icon.rgba);
+                self.brand_logo=Some(ui.ctx().load_texture("q-control-brand",image,egui::TextureOptions::LINEAR));
+            }
+        }
+        let (rect, response)=ui.allocate_exact_size(Vec2::splat(size),Sense::hover());
+        if let Some(texture)=&self.brand_logo {
+            ui.painter().image(texture.id(),rect,egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+        }
+        response.on_hover_text("Q-Control · Linux mouse configurator");
+    }
+
     fn header(&mut self, ui: &mut egui::Ui) {
         let wired = self.core.detection().wired.is_some();
         let wireless = self.core.detection().wireless.is_some();
         let selected = self.core.selected().map(|device| device.transport);
         ui.horizontal(|ui| {
-            let (mark, _) = ui.allocate_exact_size(Vec2::new(32.0, 32.0), Sense::hover());
-            ui.painter().rect_filled(mark, 9.0, pal().accent);
-            ui.painter().text(
-                mark.center(),
-                Align2::CENTER_CENTER,
-                "Q",
-                FontId::proportional(20.0),
-                pal().on_accent,
-            );
+            self.brand_mark(ui,40.0);
             ui.add_space(2.0);
             ui.vertical(|ui| {
-                ui.label(
-                    RichText::new("Q Control")
-                        .size(18.0)
-                        .strong()
-                        .color(pal().ink),
-                );
-                ui.label(
-                    RichText::new("SCIMITAR CONTROL")
-                        .size(9.5)
-                        .strong()
-                        .color(pal().muted),
-                );
+                ui.label(RichText::new("Q-Control").size(21.0).strong().color(pal().ink));
+                ui.label(RichText::new("MOUSE WORKSTATION  /  LINUX").size(10.0).color(pal().muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, fg, bg) = if self.core.output_error().is_some() {
@@ -1531,7 +1537,7 @@ impl QControlApp {
             let response = Frame::NONE
                 .fill(pal().panel)
                 .stroke(Stroke::new(1.0, pal().surface_alt))
-                .corner_radius(12.0)
+                .corner_radius(7.0)
                 .inner_margin(Margin::same(4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -1551,20 +1557,20 @@ impl QControlApp {
         ui.add_space(8.0);
         let width = ui.available_width();
         if width >= 900.0 {
+            let right_width=(width*0.26).clamp(250.,SIDE_COLUMN);
+            let left_width=width-right_width-ui.spacing().item_spacing.x;
             ui.horizontal_top(|ui| {
                 ui.allocate_ui_with_layout(
-                    Vec2::new(width - SIDE_COLUMN - 8.0, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        self.mouse_panel(ui, now);
-                    },
+                    Vec2::new(left_width,0.0),Layout::top_down(Align::Min),|ui| {
+                        ui.set_width(left_width);
+                        self.mouse_panel(ui,now);
+                    }
                 );
                 ui.allocate_ui_with_layout(
-                    Vec2::new(SIDE_COLUMN, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
+                    Vec2::new(right_width,0.0),Layout::top_down(Align::Min),|ui| {
+                        ui.set_width(right_width);
                         self.selection_summary(ui);
-                    },
+                    }
                 );
             });
         } else {
@@ -1594,6 +1600,7 @@ impl QControlApp {
     // ------------------------------------------------------------------
 
     fn group_bar(&mut self, ui: &mut egui::Ui) {
+        if ui.input(|i|i.key_pressed(egui::Key::Escape)){self.core.cancel_group_selection();}
         let active = self.core.active_group();
         let groups: Vec<(String, Rgb)> = (0..self.core.profile().groups.len())
             .map(|index| {
@@ -1601,6 +1608,7 @@ impl QControlApp {
                 (group.name.clone(), group.color)
             })
             .collect();
+        let main_slot=groups.iter().position(|(name,_)|name.eq_ignore_ascii_case("main"));
         let mut clicked = None;
         let mut layer_clicked = None;
         let mut layer_peek: Option<(usize, egui::Rect)> = None;
@@ -1609,48 +1617,12 @@ impl QControlApp {
         let now = ui.input(|i| i.time);
         card(ui, |ui| {
             ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y=4.0;
             ui.horizontal_wrapped(|ui| {
-                section_label(ui, "Groups");
-                for (index, (name, color)) in groups.iter().enumerate() {
-                    let is_active = index == active;
-                    let rgb = Color32::from_rgb(color.r, color.g, color.b);
-                    let text = if is_active {
-                        format!("{name}  ·  ACTIVE")
-                    } else {
-                        name.clone()
-                    };
-                    let fill = if is_active {
-                        blend(rgb.gamma_multiply(0.45), pal().surface)
-                    } else {
-                        pal().surface_alt
-                    };
-                    let button = egui::Button::new(
-                        RichText::new(text)
-                            .strong()
-                            .size(11.5)
-                            .color(if is_active { readable_on(fill) } else { pal().muted }),
-                    )
-                    .fill(fill)
-                    .stroke(if is_active {
-                        Stroke::new(1.5, rgb)
-                    } else {
-                        Stroke::new(1.0, pal().surface_alt)
-                    })
-                    .corner_radius(16.0);
-                    let response = ui.add(button);
-                    self.layout.group_buttons[index] = Some(response.rect);
-                    if response.clicked() {
-                        clicked = Some(index);
-                    }
-                }
-                let add = ui.add_enabled(groups.len()<MAX_GROUPS,egui::Button::new("+ Group"));
-                self.layout.add_group_button=Some(add.rect);
-                if add.clicked(){ match self.core.add_group(){ Ok(index)=>{ self.edit_layer=None; self.core.switch_group(index); self.sync_from_profile(); },Err(e)=>self.set_status(false,e) } }
-                if ui.small_button("Manage groups").clicked(){self.tab=Tab::Profiles;}
-            });
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                section_label(ui, "Layers · temporary overrides");
+                ui.label(RichText::new("Cluster 1").strong().size(15.0).color(pal().ink));
+                ui.label(RichText::new(format!("12 groups · {} active",groups[active].0)).size(11.0).color(pal().muted));
+                ui.separator();
+                section_label(ui, "Layers");
                 for index in 0..LAYER_COUNT {
                     let editing = editing_layer == Some(index);
                     let button = egui::Button::new(
@@ -1701,19 +1673,31 @@ impl QControlApp {
                             .color(pal().accent),
                     );
                 }
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("Manage groups").clicked(){self.tab=Tab::Profiles;}
+                });
             });
-            ui.label(
-                RichText::new(match editing_layer {
-                    Some(layer) => format!(
-                        "Editing layer {} - the grid and editor target this layer. Click L{} again to return to the group.",
-                        layer + 1,
-                        layer + 1
-                    ),
-                    None => "Switching releases held keys. The side zone follows the active group; the logo keeps its colour.".into(),
-                })
-                .size(11.0)
-                .color(if editing_layer.is_some() { pal().primary } else { pal().muted }),
-            );
+            ui.separator();
+            let columns=if ui.available_width()>=600.0 {6usize} else {4usize};
+            let chip_width=((ui.available_width()-(columns as f32-1.0)*ui.spacing().item_spacing.x)/columns as f32).max(40.0);
+            for row in 0..groups.len().div_ceil(columns) {
+                ui.horizontal(|ui| {
+                    for index in row*columns..((row+1)*columns).min(groups.len()) {
+                        let (name,color)=&groups[index];
+                        let is_active=index==active;
+                        let rgb=Color32::from_rgb(color.r,color.g,color.b);
+                        self.layout.group_labels.push(name.clone());
+                        let response=group_key(ui,index,name,rgb,group_accent_for_slot(index,main_slot),is_active,chip_width);
+                        self.layout.group_buttons[index]=Some(response.rect);
+                        if response.clicked(){clicked=Some(index);}
+                    }
+                });
+            }
+            if let Some(layer)=editing_layer {
+                ui.label(RichText::new(format!("Editing L{} · click again to return to group",layer+1)).size(10.5).color(pal().primary));
+            }
+
         });
         if let Some((layer, anchor)) = layer_peek {
             self.layout.peek_layer = Some(layer);
@@ -1865,31 +1849,19 @@ impl QControlApp {
 
     fn mouse_panel(&mut self, ui: &mut egui::Ui, now: Duration) {
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                mouse_glyph(ui, pal().surface_alt, pal().accent, pal().muted);
+            ui.horizontal_wrapped(|ui| {
+                mouse_glyph(ui,pal().surface_alt,pal().accent,pal().muted);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Button mapping").strong().size(16.0).color(pal().ink));
+                    ui.label(RichText::new("Select a button to edit.").size(11.5).color(pal().muted));
+                });
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Side panel")
-                            .strong()
-                            .size(16.0)
-                            .color(pal().ink),
-                    );
-                    ui.label(
-                        RichText::new("Click a button, then edit it on the right.")
-                            .size(11.5)
-                            .color(pal().muted),
-                    );
-                    ui.add_space(4.0);
-                    self.dpi_tile(ui, now);
-                    ui.label(
-                        RichText::new("Hold DPI 4 s to switch group")
-                            .size(10.5)
-                            .color(pal().muted),
-                    );
+                    self.dpi_tile(ui,now);
+                    ui.label(RichText::new("Tap/hold + B1–B12 · hold 3s for group").size(10.5).color(pal().muted));
                 });
             });
-            ui.add_space(6.0);
+            ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
                 section_label(ui, "View");
                 for (slot, (view, label)) in
@@ -2073,7 +2045,7 @@ impl QControlApp {
             }
         });
         ui.add_space(4.0);
-        section_label(ui, "Recent activity");
+        egui::CollapsingHeader::new("Recent activity").default_open(false).show(ui,|ui| {
         let mut all: Vec<crate::runtime::UiEvent> =
             self.core.events().cloned().collect();
         all.reverse();
@@ -2105,13 +2077,10 @@ impl QControlApp {
                         .size(10.0)
                         .color(kind_color(kind)),
                 );
-                ui.label(
-                    RichText::new(text)
-                        .size(10.5)
-                        .color(pal().text_dim),
-                );
+                ui.add(egui::Label::new(RichText::new(text).size(10.5).color(pal().text_dim)).wrap());
             });
         }
+        });
     }
 
     fn side_tile(&mut self, ui: &mut egui::Ui, index: usize, width: f32, now: Duration) {
@@ -2174,8 +2143,8 @@ impl QControlApp {
             Stroke::new(1.0, pal().surface_alt)
         };
         let painter = ui.painter();
-        painter.rect_filled(rect, 11.0, fill);
-        painter.rect_stroke(rect, 11.0, border, StrokeKind::Inside);
+        painter.rect_filled(rect, 7.0, fill);
+        painter.rect_stroke(rect, 7.0, border, StrokeKind::Inside);
         if response.has_focus() {
             painter.rect_stroke(
                 rect.shrink(2.0),
@@ -2213,7 +2182,7 @@ impl QControlApp {
         let chord = self.tile_label(index);
         let mut job = egui::text::LayoutJob::simple_singleline(
             chord,
-            FontId::monospace(10.5),
+            FontId::proportional(11.5),
             chord_color,
         );
         job.wrap = egui::text::TextWrapping {
@@ -2223,7 +2192,7 @@ impl QControlApp {
             overflow_character: Some('…'),
         };
         let galley = painter.layout_job(job);
-        painter.galley(rect.left_top() + Vec2::new(10.0, 31.0), galley, chord_color);
+        painter.galley(rect.left_top() + Vec2::new(10.0, 26.0), galley, chord_color);
         if response.clicked() {
             self.select_control(index);
         }
@@ -2337,7 +2306,7 @@ impl QControlApp {
                 egui::Role::Button,
                 true,
                 selected,
-                format!("DPI · {} · group cycle", self.tile_label(index)),
+                format!("DPI · {}", self.tile_label(index)),
             )
         });
         if response.hovered() {
@@ -2403,7 +2372,7 @@ impl QControlApp {
             mapping_color,
         );
         if let Some(fraction) = self.core.dpi_hold_fraction(now) {
-            if held {
+            {
                 let track = egui::Rect::from_min_max(
                     rect.left_bottom() + Vec2::new(8.0, -6.0),
                     rect.right_bottom() + Vec2::new(-8.0, -3.0),
@@ -2438,7 +2407,7 @@ impl QControlApp {
             self.select_control(index);
         }
         response.clone().on_hover_text(
-            "DPI button · short press uses its binding\nHold 4 seconds to switch to the next group",
+            "DPI · tap to arm for 3 seconds, or hold and press B1–B12. Hold DPI alone 3 seconds to show group. Tap again to cancel.",
         );
         self.layout.tiles[index] = Some(rect);
     }
@@ -3047,6 +3016,14 @@ impl QControlApp {
             ui.label(RichText::new("Select a button in the grid to edit it.").color(pal().muted));
             return;
         };
+        if index == DPI_CONTROL {
+            ui.label(RichText::new("DPI · dedicated group selector").strong().size(18.0).color(pal().ink));
+            ui.add_space(8.0);
+            ui.label("Tap DPI once, then press B1–B12 within three seconds. Or hold DPI and press a side button.");
+            ui.label("Hold DPI alone for three seconds to show the current group. A second tap cancels selection.");
+            ui.label(RichText::new("DPI is reserved for these gestures. Side-button bindings remain editable.").color(pal().muted));
+            return;
+        }
         if self.capturing {
             if let Some(captured) = capture_chord(ui) {
                 self.capturing = false;
@@ -3661,7 +3638,8 @@ impl QControlApp {
     /// Compact stand-in for the editor when the overlay is closed.
     fn selection_summary(&mut self, ui: &mut egui::Ui) {
         card(ui, |ui| {
-            section_label(ui, "Selected button");
+            ui.set_min_width(ui.available_width());
+            ui.label(RichText::new("Button details").strong().size(14.0).color(pal().ink));
             match self.selected_control {
                 Some(index) => {
                     ui.horizontal(|ui| {
@@ -3673,11 +3651,11 @@ impl QControlApp {
                         );
                         let context = match self.edit_layer {
                             Some(layer) => format!("Layer {}", layer + 1),
-                            None => format!("Group {}", self.core.active_group() + 1),
+                            None => self.core.profile().group(self.core.active_group()).name.clone(),
                         };
                         tag(ui, &context, pal().primary);
                     });
-                    let mapping = if self.core.profile().cycle_control == Some(index) { "Switch groups (global override)".into() } else { self.mapping_string(index) };
+                    let mapping = if index == DPI_CONTROL { "Dedicated group selector".into() } else if self.core.profile().cycle_control == Some(index) { "Switch groups (global override)".into() } else { self.mapping_string(index) };
                     ui.label(
                         RichText::new(if mapping.is_empty() {
                             "Unassigned".to_string()
@@ -3704,12 +3682,17 @@ impl QControlApp {
                 }
                 None => {
                     ui.label(
-                        RichText::new("Click a side button to start mapping.")
+                        RichText::new("Choose a side button to inspect or edit its action.")
                             .size(11.5)
                             .color(pal().muted),
                     );
                 }
             }
+            ui.add_space(8.0);ui.separator();
+            section_label(ui,"Current workspace");
+            ui.label(RichText::new(&self.core.profile().group(self.core.active_group()).name).strong().size(15.0).color(pal().ink));
+            ui.label(RichText::new(format!("Group {} of 12",self.core.active_group()+1)).size(11.0).color(pal().muted));
+            ui.label(RichText::new(if self.core.output_enabled(){"Key output ready"}else{"Key output inactive"}).size(11.0).color(pal().muted));
         });
     }
 
@@ -3773,7 +3756,7 @@ impl QControlApp {
             for (title, body) in [
                 ("01  Connect your mouse", "Plug in the supported Scimitar Elite Wireless receiver or USB cable. Q-Control detects and verifies the device automatically. If access is denied, follow the installer permission instructions; never run the app as root."),
                 ("Groups and layers", "Groups are full button-mapping sets with separate side colors. Add a blank group using + Group; Manage groups opens renaming and color controls. B12 group cycling follows every group. Layers are temporary mappings that override the active group when held or toggled; they are optional."),
-                ("02  Assign buttons", "Open Mouse, select B1–B12 or DPI, choose a group or layer, select an action and Apply. Use the Media, Keyboard, System, Apps, Macros or Advanced action categories. Preview logs the action without sending key output."),
+                ("02  Assign buttons", "Open Mouse, select B1–B12, choose a group or layer, select an action and Apply. Use the Media, Keyboard, System, Apps, Macros or Advanced action categories. Preview logs the action without sending key output."),
                 ("Voice switching · Discord and ChatGPT", "Choose Discord ChatGPT Mic Switch in Media. One press mutes Discord and enables ChatGPT's active microphone stream; the next reverses it. Both applications must have active capture streams. It does not change your global microphone or speaker volume."),
                 ("03  System session actions · Hold 3 seconds", "Sleep, Power Off, Reboot and Lock require a continuous physical hold of 3 seconds with verified mouse connection and key output enabled. Release early to cancel. A disconnect, mapping/group/layer change or missed input cancels the hold. Preview never locks, sleeps, reboots or powers off your computer. System authorization still applies; no force or administrator escalation."),
                 ("04  Macros", "Create a named sequence of key chords, delays and bounded repeats. Apply it to a button; saved button mappings persist in your profile. Macro preview is non-executing. A new macro, disconnect, output stop or group change cancels key output."),
@@ -3876,7 +3859,7 @@ impl QControlApp {
                     )
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut cycle, None, "None");
-                        for index in 0..CONTROL_COUNT {
+                        for index in 0..crate::SIDE_BUTTON_COUNT {
                             ui.selectable_value(&mut cycle, Some(index), control_label(index));
                         }
                     });
@@ -3886,7 +3869,7 @@ impl QControlApp {
             }
             ui.label(
                 RichText::new(
-                    "Press this control to switch to the next group. Holding DPI for four seconds always does the same.",
+                    "Press this control to switch to the next group. Tap DPI, then press a side button to select its group; or hold DPI while pressing it.",
                 )
                 .size(10.0)
                 .color(pal().muted),
@@ -4687,9 +4670,104 @@ fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     Frame::NONE
         .fill(pal().surface)
         .stroke(Stroke::new(1.0, pal().surface_alt))
-        .corner_radius(14.0)
-        .inner_margin(Margin::same(14))
+        .corner_radius(9.0)
+        .inner_margin(Margin::same(12))
         .show(ui, add);
+}
+
+/// Blend two opaque colors by weight, preserving actual configured RGB independently.
+fn mix_rgb(base:Color32, accent:Color32, weight:f32)->Color32 {
+    let c=|a:u8,b:u8| (a as f32*(1.-weight)+b as f32*weight).round() as u8;
+    Color32::from_rgb(c(base.r(),accent.r()),c(base.g(),accent.g()),c(base.b(),accent.b()))
+}
+
+/// Twelve unambiguous slot colors for the selector UI. These are navigation
+/// accents, intentionally independent of the user's saved device RGB colors.
+fn group_accent(index:usize)->Color32 {
+    const COLORS:[[u8;3];12]=[
+        [231,91,92],   // coral
+        [234,140,68],  // orange
+        [215,179,62],  // amber
+        [154,190,67],  // lime
+        [70,183,112],  // emerald
+        [42,176,154],  // jade
+        [47,174,208],  // cyan
+        [74,135,230],  // sapphire
+        [116,111,225], // indigo
+        [164,111,220], // violet
+        [208,102,194], // magenta
+        [228,102,142], // rose
+    ];
+    let [r,g,b]=COLORS[index%COLORS.len()];
+    Color32::from_rgb(r,g,b)
+}
+
+/// Reserve the red UI key for the first exact Main name (case insensitive)
+/// and assign each remaining slot its own non-red accent, without changing RGB.
+fn group_accent_for_slot(index:usize,main_slot:Option<usize>)->Color32 {
+    match main_slot {
+        Some(main) if index==main => group_accent(0),
+        Some(main) => group_accent(if index<main {index+1}else{index}),
+        None => group_accent(index),
+    }
+}
+
+#[cfg(test)]
+mod group_key_palette_tests {
+    use super::*;
+    #[test]
+    fn twelve_unique_accents_and_legible_names() {
+        let colors:std::collections::HashSet<_>=(0..12).map(|i|group_accent(i).to_array()).collect();
+        assert_eq!(colors.len(),12);
+        for main in 0..12 {
+            assert_eq!(group_accent_for_slot(main,Some(main)),group_accent(0));
+            let colors:std::collections::HashSet<_>=(0..12).map(|i|group_accent_for_slot(i,Some(main)).to_array()).collect();
+            assert_eq!(colors.len(),12);
+        }
+        for theme in [ThemeName::IvoryAtelier,ThemeName::MidnightNavy] {
+            set_theme(theme);
+            for i in 0..12 {
+                for weight in [0.12,0.20,0.32] {
+                    let bg=mix_rgb(pal().surface,group_accent(i),weight);
+                    let fg=readable_on(bg);
+                    let a=relative_luminance(bg);let b=relative_luminance(fg);
+                    assert!((a.max(b)+0.05)/(a.min(b)+0.05)>=4.5);
+                }
+            }
+        }
+        set_theme(ThemeName::System);
+    }
+}
+
+/// A keyboard-style group key: slot number and LED dot sit above the saved name.
+/// Selected keys carry an inset tint, prominent border and explicit live marker.
+fn group_key(ui:&mut egui::Ui,index:usize,name:&str,device_rgb:Color32,rgb:Color32,active:bool,width:f32)->egui::Response {
+    let (rect,response)=ui.allocate_exact_size(Vec2::new(width,39.),Sense::click());
+    let p=pal();
+    let hover=response.hovered();
+    let fill=mix_rgb(p.surface,rgb,if active {0.32} else if hover {0.20} else {0.12});
+    let edge=mix_rgb(if active {p.primary}else{p.surface_alt},rgb,if active {0.85}else{0.44});
+    let painter=ui.painter();
+    painter.rect_filled(rect,7.,fill);
+    painter.rect_stroke(rect,7.,Stroke::new(if active {1.8}else{1.0},edge),StrokeKind::Inside);
+    if active {
+        painter.rect_stroke(rect.shrink(2.5),5.,Stroke::new(1.0,mix_rgb(fill,rgb,0.35)),StrokeKind::Inside);
+    }
+    let dot=rect.left_top()+Vec2::new(10.,10.);
+    painter.circle_filled(dot,3.8,rgb);
+    painter.circle_stroke(dot,4.6,Stroke::new(0.8,mix_rgb(p.ink,rgb,0.55)));
+    painter.text(rect.left_top()+Vec2::new(18.,5.),Align2::LEFT_TOP,format!("{:02}",index+1),FontId::monospace(10.),readable_on(fill));
+    if active && width>=75. {
+        painter.text(rect.right_top()+Vec2::new(-8.,5.),Align2::RIGHT_TOP,"ACTIVE",FontId::proportional(9.),p.ink);
+    }
+    let mut job=egui::text::LayoutJob::simple_singleline(name.to_owned(),FontId::proportional(12.5),readable_on(fill));
+    job.wrap=egui::text::TextWrapping{max_width:(rect.width()-16.).max(10.),max_rows:1,break_anywhere:true,overflow_character:Some('…')};
+    let text=painter.layout_job(job);
+    painter.galley(rect.left_top()+Vec2::new(8.,20.),text,readable_on(fill));
+    if response.has_focus() {painter.rect_stroke(rect.shrink(1.5),6.,Stroke::new(2.,p.primary),StrokeKind::Inside);}
+    if hover {ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);}
+    response.widget_info(||egui::WidgetInfo::selected(egui::Role::Button,true,active,format!("Group {}: {}",index+1,name)));
+    response.on_hover_text(format!("{} · {}{}\nDevice side RGB #{:02X}{:02X}{:02X}",index+1,name,if active{" · active"}else{""},device_rgb.r(),device_rgb.g(),device_rgb.b()))
 }
 
 /// Small uppercase section label used inside cards.
@@ -4738,16 +4816,16 @@ fn nav_tab(ui: &mut egui::Ui, current: &mut Tab, value: Tab, label: &str) -> egu
             .color(if selected {
                 pal().on_accent
             } else {
-                pal().muted
+                pal().ink
             }),
     )
     .fill(if selected {
-        pal().accent
+        pal().primary
     } else {
         Color32::TRANSPARENT
     })
     .stroke(Stroke::NONE)
-    .corner_radius(9.0)
+    .corner_radius(6.0)
     .min_size(Vec2::new(0.0, 30.0));
     let response = ui.add(button);
     if response.clicked() {
@@ -4908,6 +4986,25 @@ fn kind_color(kind: EventKind) -> Color32 {
     }
 }
 
+/// Native desktop OSD, not a second focusable window. Bounded queue keeps input responsive.
+fn group_osd_worker()->mpsc::SyncSender<String> {
+    let (tx,rx)=mpsc::sync_channel::<String>(1);
+    std::thread::spawn(move || {
+        while let Ok(mut text)=rx.recv() {
+            while let Ok(newest)=rx.try_recv(){text=newest;}
+            let shown=async_io::block_on(async {
+                let connection=zbus::Connection::session().await?;
+                connection.call_method(Some("org.kde.plasmashell"),"/org/kde/osdService",Some("org.kde.osdService"),"showText",&("input-mouse",text.as_str())).await?;
+                Ok::<(),zbus::Error>(())
+            }).is_ok();
+            if !shown {
+                let _=std::process::Command::new("notify-send").args(["--app-name=Q-Control","--expire-time=2000","--transient","--icon=input-mouse","Current shortcut group",text.as_str()]).status();
+            }
+        }
+    });
+    tx
+}
+
 impl eframe::App for QControlApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = self.now();
@@ -4931,6 +5028,12 @@ impl eframe::App for QControlApp {
         self.core.tick(now);
         self.core.poll_input();
         let after = self.core.activity_seq();
+        let seq=self.core.group_osd_seq();
+        if seq!=self.group_osd_seen {
+            self.group_osd_seen=seq;
+            let tx=self.group_osd_tx.get_or_insert_with(group_osd_worker);
+            let _=tx.try_send(self.core.group_osd_text());
+        }
         if after != before {
             // Paint the TAP/HELD state immediately; a rapid tap may already be
             // released by the time this frame is processed.

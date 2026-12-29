@@ -27,8 +27,9 @@ use std::time::Duration;
 
 pub const EVENT_LOG_LIMIT: usize = 500;
 
-/// Hold the DPI button this long to switch shortcut groups.
-pub const DPI_HOLD: Duration = Duration::from_secs(4);
+/// A continuous DPI hold shows the current group.
+pub const DPI_GROUP_HOLD: Duration = Duration::from_secs(3);
+pub const GROUP_SELECT_WINDOW: Duration = Duration::from_secs(3);
 
 /// Delay before the first automatic-session retry; it doubles after each
 /// consecutive failure up to [`AUTO_RETRY_MAX`]. Retries are scheduled on the
@@ -176,11 +177,12 @@ pub struct AppCore {
     // One armed system action, tied to the original physical button and decoder generation.
     session_hold: Option<(usize, SessionAction, Duration, Duration, u64)>,
     recent_press: [Option<Duration>; CONTROL_COUNT],
-    /// DPI long-hold state: press time, whether the 4 s switch already fired,
-    /// and the group that was active when the press began.
+    /// DPI gesture: physical modifier and bounded tap-to-select Cluster 1 mode.
     dpi_pressed_at: Option<Duration>,
     dpi_hold_fired: bool,
-    dpi_group_at_press: usize,
+    group_select_until: Option<Duration>,
+    group_osd_seq: u64,
+    dpi_consumed: bool,
     /// Three-flash confirmation on the side lighting zone after a group switch.
     lighting_blink: Option<LightingBlink>,
     /// Layers currently held / toggled, as bitmasks.
@@ -253,7 +255,9 @@ impl AppCore {
             recent_press: [None; CONTROL_COUNT],
             dpi_pressed_at: None,
             dpi_hold_fired: false,
-            dpi_group_at_press: 0,
+            group_select_until: None,
+            group_osd_seq: 0,
+            dpi_consumed:false,
             lighting_blink: None,
             layer_hold: 0,
             layer_toggle: 0,
@@ -307,6 +311,7 @@ impl AppCore {
         let mut initial = core.profile.clone();
         initial.name = AUTOSAVE_PROFILE.to_string();
         core.last_saved_profile = serde_json::to_string(&initial).ok();
+        core.profile.ensure_cluster_one();
         core
     }
 
@@ -472,38 +477,33 @@ impl AppCore {
         self.pump_button_press_feedback(now);
     }
 
-    /// A four-second DPI hold switches to the next shortcut group. A short
-    /// press keeps its normal mapping. If the press itself already switched
-    /// groups (cycle shortcut or a Group action), the long hold does nothing.
+    /// Expire the tap selector and display the current group on a continuous hold.
     fn check_dpi_hold(&mut self, now: Duration) {
-        let Some(start) = self.dpi_pressed_at else {
-            return;
-        };
-        if self.dpi_hold_fired || now.saturating_sub(start) < DPI_HOLD {
-            return;
+        if self.group_select_until.is_some_and(|t| now >= t) {self.group_select_until=None;self.log(EventKind::Profile,"Cluster 1 selection cancelled (timeout)");}
+        if self.dpi_pressed_at.is_some_and(|t|now.saturating_sub(t)>=DPI_GROUP_HOLD) && !self.dpi_consumed && !self.dpi_hold_fired && self.decoder.stats().last_mask.is_some_and(|mask|mask & (1 << DPI_CONTROL) != 0) {
+            self.dpi_hold_fired=true;
+            self.show_group_osd();
+            self.log(EventKind::Profile,"Cluster 1 current group displayed");
         }
-        self.dpi_hold_fired = true;
-        if self.profile.active_group() != self.dpi_group_at_press {
-            return;
-        }
-        let next = self.cycle_group();
-        self.log(
-            EventKind::Profile,
-            format!(
-                "DPI held {}s: shortcut group {} active",
-                DPI_HOLD.as_secs(),
-                next + 1
-            ),
-        );
     }
 
-    /// How far the DPI long-hold has progressed, for the tile's progress bar.
+    pub fn group_osd_seq(&self)->u64 {self.group_osd_seq}
+    pub fn group_osd_text(&self)->String {
+        if self.group_select_active(self.now) {return "Cluster 1 · Select group\nPress B1–B12 within 3 seconds".into();}
+        let n=self.active_group();let name=&self.profile.group(n).name;
+        format!("Cluster 1 · {} / 12\n{}",n+1,name)
+    }
+    fn show_group_osd(&mut self){self.group_osd_seq=self.group_osd_seq.wrapping_add(1);}
+
+    pub fn group_select_active(&self, now: Duration) -> bool { self.group_select_until.is_some_and(|t| now < t) }
+
+    pub fn cancel_group_selection(&mut self) { self.group_select_until=None; }
+
     pub fn dpi_hold_fraction(&self, now: Duration) -> Option<f32> {
-        let start = self.dpi_pressed_at?;
-        if self.dpi_hold_fired {
-            return Some(1.0);
-        }
-        Some((now.saturating_sub(start).as_secs_f32() / DPI_HOLD.as_secs_f32()).clamp(0.0, 1.0))
+        self.group_select_until.map(|t|(t.saturating_sub(now).as_secs_f32()/GROUP_SELECT_WINDOW.as_secs_f32()).clamp(0.,1.)).or_else(|| {
+            if self.dpi_consumed || self.dpi_hold_fired {return None;}
+            self.dpi_pressed_at.map(|t|(now.saturating_sub(t).as_secs_f32()/DPI_GROUP_HOLD.as_secs_f32()).clamp(0.,1.))
+        })
     }
 
     pub fn force_scan(&mut self) {
@@ -902,6 +902,7 @@ impl AppCore {
     }
 
     fn close_input_and_release(&mut self) {
+        self.cancel_group_selection();self.dpi_pressed_at=None;self.dpi_hold_fired=false;self.dpi_consumed=true;
         self.session_hold = None;
         self.input_file = None;
         self.input_path = None;
@@ -945,6 +946,7 @@ impl AppCore {
             if self.session_active() {
                 self.terminate_session(StopReason::DeviceError);
             } else {
+                self.cancel_group_selection();self.dpi_pressed_at=None;self.dpi_hold_fired=false;self.dpi_consumed=true;
                 let events = self.decoder.disconnect();
                 self.handle_side_events(events);
                 if self.output_enabled {
@@ -960,6 +962,7 @@ impl AppCore {
     /// Feed one raw interface-2 report. Public for tests and the input reader.
     pub fn ingest_report(&mut self, report: &[u8], now: Duration) {
         self.now = now;
+        self.check_dpi_hold(now);
         let events = self.decoder.ingest(report, now);
         // A raw release cancels immediately, even during release debounce.
         if let Some((index, _, _, _, _)) = self.session_hold {
@@ -967,10 +970,28 @@ impl AppCore {
                 self.session_hold = None;
             }
         }
+        // A side press immediately after raw DPI release must see the tap's
+        // selector even when the ordinary release debounce has not elapsed.
+        if self.dpi_pressed_at.is_some() && self.decoder.stats().last_mask.is_some_and(|mask|mask & (1 << DPI_CONTROL)==0)
+            && events.iter().any(|e|matches!(e,SideEvent::Press(b) if (*b as usize)<SIDE_BUTTON_COUNT)) {
+            self.finish_dpi_gesture();
+        }
         self.handle_side_events(events);
     }
 
-    fn handle_side_events(&mut self, events: Vec<SideEvent>) {
+    fn finish_dpi_gesture(&mut self) {
+        let was_pressed=self.dpi_pressed_at.take().is_some();
+        if was_pressed && !self.dpi_consumed && !self.dpi_hold_fired {
+            self.group_select_until=Some(self.now+GROUP_SELECT_WINDOW);
+            self.show_group_osd();
+            self.log(EventKind::Profile,"Cluster 1: press side button 1–12 to select a group");
+        }
+        self.dpi_consumed=false;self.dpi_hold_fired=false;
+    }
+
+    fn handle_side_events(&mut self, mut events: Vec<SideEvent>) {
+        // If DPI and a side button arrive in the same report, arm DPI first.
+        events.sort_by_key(|event| !matches!(event, SideEvent::Press(button) if *button as usize == DPI_CONTROL));
         for event in events {
             match event {
                 SideEvent::Press(button) => {
@@ -987,16 +1008,44 @@ impl AppCore {
                         self.request_button_press_feedback(index);
                     }
                     if index == DPI_CONTROL {
-                        self.dpi_pressed_at = Some(self.now);
-                        self.dpi_hold_fired = false;
-                        self.dpi_group_at_press = self.profile.active_group();
+                        self.dpi_pressed_at=Some(self.now);self.dpi_hold_fired=false;self.dpi_consumed=false;
+                        if self.group_select_active(self.now) {
+                            self.cancel_group_selection();self.dpi_consumed=true;self.log(EventKind::Profile,"Cluster 1 selection cancelled");
+                        }
+                        continue;
                     }
+                    if index < SIDE_BUTTON_COUNT && self.dpi_pressed_at.is_some() && self.decoder.stats().last_mask.is_some_and(|mask|mask & (1 << DPI_CONTROL) != 0) {
+                        // Physical modifier; stays available until raw DPI release.
+                        self.dpi_consumed=true;
+                        self.cancel_group_selection();
+                        if index==self.active_group(){self.show_group_osd();}else{self.switch_group(index);}
+                        continue;
+                    }
+                    if index < SIDE_BUTTON_COUNT && self.group_select_active(self.now) {
+                        self.cancel_group_selection();if index==self.active_group(){self.show_group_osd();}else{self.switch_group(index);}continue;
+                    }
+                    self.dispatch_mapped_press(index);
+                }
+                SideEvent::Release(button) => {
+                    let index = button as usize;
+                    if index < CONTROL_COUNT {self.held[index]=false;if self.session_hold.is_some_and(|(button,..)|button==index){self.session_hold=None;}self.activity_seq=self.activity_seq.wrapping_add(1);}
+                    if index==DPI_CONTROL {
+                        self.finish_dpi_gesture();
+                        continue;
+                    }
+                    self.release_mapped(index);
+                }
+            }
+        }
+    }
+
+    fn dispatch_mapped_press(&mut self,index:usize) {
                     if index < CONTROL_COUNT && self.profile.cycle_control == Some(index) {
                         // The cycle shortcut takes precedence over that
                         // control's normal mapping; the group switch releases
                         // any held chord before the mappings change.
                         self.cycle_group();
-                        continue;
+                        return;
                     }
                     match self.resolve_action(index) {
                         Some(Action::Key(chord)) => self.press_chord(index, &chord),
@@ -1030,18 +1079,8 @@ impl AppCore {
                             format!("{} press (no mapping)", control_label(index)),
                         ),
                     }
-                }
-                SideEvent::Release(button) => {
-                    let index = button as usize;
-                    if index < CONTROL_COUNT {
-                        self.held[index] = false;
-                        if self.session_hold.is_some_and(|(button, ..)| button == index) { self.session_hold = None; }
-                        self.activity_seq = self.activity_seq.wrapping_add(1);
-                    }
-                    if index == DPI_CONTROL {
-                        self.dpi_pressed_at = None;
-                        self.dpi_hold_fired = false;
-                    }
+    }
+    fn release_mapped(&mut self,index:usize) {
                     if index < CONTROL_COUNT {
                         if let Some(layer) = self.held_layer_by_control[index].take() {
                             self.session_hold = None;
@@ -1078,9 +1117,6 @@ impl AppCore {
                     } else {
                         self.log(EventKind::Input, format!("{} release", control_label(index)));
                     }
-                }
-            }
-        }
     }
 
     fn arm_session_hold(&mut self, index: usize, action: SessionAction) {
@@ -1218,7 +1254,7 @@ impl AppCore {
             });
             if self.profile.cycle_control == Some(DPI_CONTROL) {
                 steps.push(ResolutionStep {
-                    source: "Hold 4 s · cycle group".to_string(),
+                    source: "DPI tap or hold · select B1–B12".to_string(),
                     action: None,
                     active: true,
                     winner: false,
@@ -1507,6 +1543,7 @@ impl AppCore {
 
     fn cancel_runtime_overrides(&mut self) {
         self.session_hold = None;
+        self.cancel_group_selection();
         self.cancel_macro();
         if let Some(feedback) = self.button_press_feedback.take() {
             if feedback.last_write.is_some() && self.session_active() && self.lighting_blink.is_none() {
@@ -1912,6 +1949,7 @@ impl AppCore {
     }
 
     fn after_group_switch(&mut self, index: usize) {
+        self.show_group_osd();
         if self.output_enabled {
             self.release_all_output();
         }
@@ -1997,7 +2035,8 @@ impl AppCore {
         }
     }
 
-    pub fn set_profile(&mut self, profile: Profile) {
+    pub fn set_profile(&mut self, mut profile: Profile) {
+        profile.ensure_cluster_one();
         // A loaded profile's colours are its saved colours; the next
         // automatic session restores them from this profile, not any
         // zones cached under the previous one.
@@ -2444,9 +2483,13 @@ mod tests {
                 .core
                 .recent_press_age(DPI_CONTROL, Duration::from_millis(20))
                 .is_some());
-            assert!(h.sink.lock().unwrap().pressed().contains(&crate::keymap::Key::F13.keycode()));
-            h.core.ingest_report(&report[..2].iter().copied().chain(0u32.to_le_bytes()).chain([0, 0]).collect::<Vec<_>>(), Duration::from_millis(30));
+            h.core.tick(Duration::from_millis(450));
+            assert!(h.sink.lock().unwrap().events.is_empty());
+            h.core.ingest_report(&report[..2].iter().copied().chain(0u32.to_le_bytes()).chain([0, 0]).collect::<Vec<_>>(), Duration::from_millis(460));
             assert!(!h.core.held()[DPI_CONTROL]);
+            h.core.tick(Duration::from_millis(861));
+            assert!(h.core.group_select_active(Duration::from_millis(861)));
+            assert!(h.sink.lock().unwrap().events.is_empty());
             assert!(h.sink.lock().unwrap().pressed().is_empty());
         }
     }
@@ -2477,19 +2520,142 @@ mod tests {
     }
 
     #[test]
-    fn dpi_hold_switches_group_after_four_seconds_once() {
-        let mut h = harness(Some(device(Transport::Wired)), Duration::ZERO);
-        dpi_report(Transport::Wired, true, Duration::from_millis(10), &mut h.core);
-        h.core.tick(Duration::from_secs(3));
-        assert_eq!(h.core.active_group(), 0);
-        h.core
-            .tick(Duration::from_secs(4) + Duration::from_millis(20));
-        assert_eq!(h.core.active_group(), 1, "four seconds switches group");
-        dpi_report(Transport::Wired, false, Duration::from_secs(5), &mut h.core);
-        h.core.tick(Duration::from_secs(10));
-        assert_eq!(h.core.active_group(), 1, "release does not switch again");
+    fn dpi_held_modifier_consumes_side_press_and_release() {
+        for transport in [Transport::Wired,Transport::Wireless] {
+            let mut h=harness(Some(device(transport)),Duration::ZERO);
+            h.core.set_action(DPI_CONTROL,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+            h.core.set_action(7,Some(Action::Key(KeyChord::parse("F14").unwrap())));
+            h.core.set_output_enabled(true).unwrap();
+            let report=|mask:u16| {let mut r=transport.expected_header().to_vec();r.extend_from_slice(&crate::input::word_from_controls(mask).to_le_bytes());r.extend_from_slice(&[0,0]);r};
+            h.core.ingest_report(&report((1<<DPI_CONTROL)|(1<<7)),Duration::from_millis(10));
+            assert_eq!(h.core.active_group(),7);
+            h.core.ingest_report(&report(1<<7),Duration::from_millis(20));
+            h.core.ingest_report(&report(0),Duration::from_millis(30));
+            h.core.tick(Duration::from_millis(500));
+            assert!(h.sink.lock().unwrap().events.is_empty(),"both modifier and side selector must be consumed");
+            h.core.set_action(7,Some(Action::Key(KeyChord::parse("F14").unwrap())));
+            h.core.ingest_report(&report(1<<7),Duration::from_millis(550));
+            h.core.ingest_report(&report(0),Duration::from_millis(560));
+            assert_eq!(h.sink.lock().unwrap().events.len(),2,"after DPI release, normal side mapping returns");
+        }
     }
 
+    #[test]
+    fn dpi_release_with_side_press_before_debounce_selects_group() {
+        let transport=Transport::Wired;
+        let mut h=harness(Some(device(transport)),Duration::from_millis(30));
+        h.core.set_action(7,Some(Action::Key(KeyChord::parse("F14").unwrap())));
+        h.core.set_output_enabled(true).unwrap();
+        dpi_report(transport,true,Duration::from_millis(10),&mut h.core);
+        press(&mut h.core,7,false,Duration::from_millis(20));
+        assert_eq!(h.core.active_group(),7);
+        release_report(&mut h.core,Duration::from_millis(35));
+        h.core.tick(Duration::from_millis(75));
+        assert!(!h.core.group_select_active(Duration::from_millis(75)));
+        assert!(h.sink.lock().unwrap().events.is_empty());
+    }
+    #[test]
+    fn dpi_single_tap_selects_exact_group_without_mapping() {
+        let mut h=harness(Some(device(Transport::Wired)),Duration::ZERO);
+        h.core.set_action(DPI_CONTROL,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+        h.core.set_action(7,Some(Action::Key(KeyChord::parse("F14").unwrap())));
+        h.core.set_output_enabled(true).unwrap();
+        dpi_report(Transport::Wired,true,Duration::from_millis(10),&mut h.core);
+        dpi_report(Transport::Wired,false,Duration::from_millis(20),&mut h.core);
+        assert!(h.core.group_select_active(Duration::from_millis(110)));
+        press(&mut h.core,7,false,Duration::from_millis(120));
+        release_report(&mut h.core,Duration::from_millis(130));
+        assert_eq!(h.core.active_group(),7);assert_eq!(h.core.profile().groups.len(),12);
+        assert!(h.sink.lock().unwrap().events.is_empty(),"selection must not emit DPI or side-button mapping");
+        assert!(!h.core.group_select_active(Duration::from_millis(130)));
+    }
+
+    #[test]
+    fn dpi_three_second_hold_shows_group_once_without_action_or_change() {
+        for transport in [Transport::Wired,Transport::Wireless] {
+            let mut h=harness(Some(device(transport)),Duration::ZERO);
+            h.core.set_action(DPI_CONTROL,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+            h.core.set_output_enabled(true).unwrap();h.core.switch_group(7);
+            let seq=h.core.group_osd_seq();
+            dpi_report(transport,true,Duration::from_millis(10),&mut h.core);
+            h.core.tick(Duration::from_millis(3009));
+            assert_eq!(h.core.group_osd_seq(),seq);
+            assert!(h.sink.lock().unwrap().events.is_empty());
+            h.core.tick(Duration::from_millis(3010));
+            assert_eq!(h.core.group_osd_seq(),seq+1);
+            h.core.tick(Duration::from_millis(4500));
+            dpi_report(transport,false,Duration::from_millis(4600),&mut h.core);
+            h.core.tick(Duration::from_millis(5100));
+            assert_eq!(h.core.active_group(),7);assert_eq!(h.core.group_osd_seq(),seq+1);
+            assert!(h.core.group_osd_text().contains("Group 8"));assert!(!h.core.group_select_active(Duration::from_millis(5100)));
+            assert!(h.sink.lock().unwrap().events.is_empty());
+        }
+    }
+
+    #[test]
+    fn dpi_raw_release_before_threshold_does_not_show_during_debounce() {
+        let mut h=harness(Some(device(Transport::Wired)),Duration::from_millis(30));
+        h.core.set_action(DPI_CONTROL,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+        h.core.set_output_enabled(true).unwrap();
+        let seq=h.core.group_osd_seq();
+        dpi_report(Transport::Wired,true,Duration::from_millis(10),&mut h.core);
+        dpi_report(Transport::Wired,false,Duration::from_millis(3000),&mut h.core);
+        h.core.tick(Duration::from_millis(3010));
+        assert_eq!(h.core.group_osd_seq(),seq);
+        h.core.tick(Duration::from_millis(3040));
+        h.core.tick(Duration::from_millis(3450));
+        assert_eq!(h.core.group_osd_seq(),seq+1);
+        assert!(h.core.group_osd_text().contains("Select group"));
+        assert!(h.sink.lock().unwrap().events.is_empty());
+        assert!(h.core.group_select_active(Duration::from_millis(3450)));
+    }
+
+    #[test]
+    fn dpi_second_tap_only_cancels_selection() {
+        let mut h=harness(Some(device(Transport::Wired)),Duration::ZERO);
+        h.core.set_action(DPI_CONTROL,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+        h.core.set_output_enabled(true).unwrap();
+        let seq=h.core.group_osd_seq();
+        for start in [10,100] {
+            dpi_report(Transport::Wired,true,Duration::from_millis(start),&mut h.core);
+            dpi_report(Transport::Wired,false,Duration::from_millis(start+20),&mut h.core);
+        }
+        h.core.tick(Duration::from_millis(1000));
+        assert_eq!(h.core.active_group(),0);assert_eq!(h.core.group_osd_seq(),seq+1);
+        assert!(!h.core.group_select_active(Duration::from_millis(1000)));
+        assert!(h.sink.lock().unwrap().events.is_empty());
+    }
+    #[test]
+    fn dpi_selection_timeout_cancel_and_group_twelve() {
+        let mut h=harness(Some(device(Transport::Wireless)),Duration::ZERO);
+        h.core.set_output_enabled(true).unwrap();
+        h.core.set_action(11,Some(Action::Key(KeyChord::parse("F24").unwrap())));
+        for (start, select) in [(10,false),(4000,true)] {
+            dpi_report(Transport::Wireless,true,Duration::from_millis(start),&mut h.core);
+            dpi_report(Transport::Wireless,false,Duration::from_millis(start+20),&mut h.core);
+            assert!(h.core.group_select_active(Duration::from_millis(start+110)));
+            if select {
+                press(&mut h.core,11,false,Duration::from_millis(start+120));release_report(&mut h.core,Duration::from_millis(start+130));
+                assert_eq!(h.core.active_group(),11);
+            } else {
+                h.core.tick(Duration::from_millis(start+3200));assert!(!h.core.group_select_active(Duration::from_millis(start+3200)));
+                assert_eq!(h.core.active_group(),0);
+            }
+        }
+        assert!(h.sink.lock().unwrap().events.is_empty());
+    }
+    #[test]
+    fn dpi_single_tap_arms_without_mapping() {
+        let mut h=harness(Some(device(Transport::Wired)),Duration::ZERO);
+        h.core.set_action(DPI_CONTROL,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+        h.core.set_output_enabled(true).unwrap();
+        dpi_report(Transport::Wired,true,Duration::from_millis(10),&mut h.core);
+        dpi_report(Transport::Wired,false,Duration::from_millis(20),&mut h.core);
+        assert!(h.sink.lock().unwrap().events.is_empty());
+        h.core.tick(Duration::from_millis(430));
+        assert!(h.core.group_select_active(Duration::from_millis(430)));
+        assert!(h.sink.lock().unwrap().events.is_empty());
+    }
     #[test]
     fn rapid_tap_keeps_a_recent_press_flash_after_release() {
         let mut h = harness(Some(device(Transport::Wired)), Duration::ZERO);
@@ -2576,7 +2742,7 @@ mod tests {
     }
 
     #[test]
-    fn cycle_shortcut_switches_group_and_skips_its_mapping() {
+    fn reserved_dpi_selector_does_not_run_legacy_cycle_override() {
         use crate::input::word_from_controls;
         let mut h = harness(Some(device(Transport::Wireless)), Duration::ZERO);
         h.core.set_cycle_control(Some(DPI_CONTROL));
@@ -2589,10 +2755,13 @@ mod tests {
         report.extend_from_slice(&word.to_le_bytes());
         report.extend_from_slice(&[0, 0]);
         h.core.ingest_report(&report, Duration::from_millis(1));
-        assert_eq!(h.core.active_group(), 1);
+        dpi_report(Transport::Wireless,false,Duration::from_millis(40),&mut h.core);
+        h.core.tick(Duration::from_millis(450));
+        assert_eq!(h.core.active_group(), 0);
+        assert!(h.core.group_select_active(Duration::from_millis(450)));
         assert!(
             h.sink.lock().unwrap().pressed().is_empty(),
-            "the cycle shortcut takes precedence over the DPI mapping"
+            "DPI selector suppresses the legacy cycle shortcut"
         );
     }
 

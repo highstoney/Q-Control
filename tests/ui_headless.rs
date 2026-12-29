@@ -249,12 +249,15 @@ fn all_thirteen_tiles_fit_and_are_clickable_at_both_sizes() {
 
 #[test]
 fn group_switches_are_visible_and_clickable_at_both_sizes() {
-    use q_control::profile::GROUP_COUNT;
+    use q_control::profile::MAX_GROUPS;
     for size in [(1040.0, 720.0), (1320.0, 940.0)] {
         let mut h = Harness::new(true, size);
         let screen = h.screen;
+        h.app.core_mut().rename_group(0,"Studio Mix").unwrap();
+        h.app.core_mut().rename_group(7,"Live Performance").unwrap();
         h.frame(Vec::new());
-        let rects: Vec<egui::Rect> = (0..GROUP_COUNT)
+        assert_eq!(h.app.layout().group_labels[0],"Studio Mix");assert_eq!(h.app.layout().group_labels[7],"Live Performance");
+        let rects: Vec<egui::Rect> = (0..MAX_GROUPS)
             .map(|index| {
                 h.app.layout().group_buttons[index]
                     .unwrap_or_else(|| panic!("group {index} missing at {size:?}"))
@@ -275,7 +278,7 @@ fn group_switches_are_visible_and_clickable_at_both_sizes() {
                 assert!(!overlaps(rects[i], rects[j]), "groups {i}/{j} overlap at {size:?}");
             }
         }
-        for index in 0..GROUP_COUNT {
+        for index in 0..MAX_GROUPS {
             let center = h.app.layout().group_buttons[index].unwrap().center();
             h.click(center);
             assert_eq!(h.app.active_group(), index, "group {index} click at {size:?}");
@@ -799,10 +802,10 @@ fn lighting_renders_once_and_preview_buttons_are_interactive() {
 }
 
 #[test]
-fn add_group_button_creates_selectable_fourth_group() {
+fn cluster_one_has_twelve_selectable_groups() {
     let mut h=Harness::new(true,(1320.0,940.0));h.frame(Vec::new());
-    let add=h.app.layout().add_group_button.unwrap();h.click(add.center());h.frame(Vec::new());
-    assert_eq!(h.app.core().profile().groups.len(),4);assert_eq!(h.app.active_group(),3);
+    assert_eq!(h.app.core().profile().groups.len(),12);
+    h.click(h.app.layout().group_buttons[3].unwrap().center());h.frame(Vec::new());assert_eq!(h.app.active_group(),3);
     assert!(h.app.layout().group_buttons[3].is_some());
     h.click(h.app.layout().group_buttons[0].unwrap().center());assert_eq!(h.app.active_group(),0);
 }

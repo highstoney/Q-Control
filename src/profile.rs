@@ -279,6 +279,8 @@ impl Profile {
         Ok(())
     }
 
+    pub fn ensure_cluster_one(&mut self) { while self.groups.len()<MAX_GROUPS { self.groups.push(ShortcutGroup::default_at(self.groups.len())); } }
+
     pub fn add_group(&mut self) -> Result<usize, ProfileError> {
         if self.groups.len() >= MAX_GROUPS { return Err(ProfileError::Invalid(format!("maximum {MAX_GROUPS} groups per profile"))); }
         let index = self.groups.len();
@@ -788,6 +790,18 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cluster_migration_keeps_original_groups_and_blank_new_slots() {
+        let mut p=Profile::empty("legacy");
+        p.group_mut(0).bindings[0]=Some(key("F13"));
+        p.group_mut(2).color=Rgb::new(1,2,3);
+        p.set_active_group(2);
+        let before=p.clone();p.ensure_cluster_one();
+        assert_eq!(p.groups.len(),12);assert_eq!(&p.groups[..3],&before.groups[..]);
+        assert_eq!(p.active_group(),2);
+        assert!(p.groups[3..].iter().all(|g|g.bindings.iter().all(Option::is_none)));
+        assert_eq!(p.dpi_binding,before.dpi_binding);assert_eq!(p.lighting,before.lighting);
+    }
     #[test]
     fn group_switching_changes_only_side_bindings() {
         let mut profile = Profile::empty("test");

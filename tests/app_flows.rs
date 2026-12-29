@@ -332,18 +332,17 @@ fn dpi_control_press_release_on_both_transports() {
         report.extend_from_slice(&[0, 0]);
         h.core.ingest_report(&report, Duration::from_millis(1));
         assert!(h.core.held()[DPI_CONTROL], "{transport:?}");
-        assert!(h
-            .sink
-            .lock()
-            .unwrap()
-            .pressed()
-            .contains(&Key::F13.keycode()));
+        h.core.tick(Duration::from_millis(450));
+        assert!(h.sink.lock().unwrap().events.is_empty());
 
         let mut release = vec![header[0], header[1]];
         release.extend_from_slice(&0u32.to_le_bytes());
         release.extend_from_slice(&[0, 0]);
-        h.core.ingest_report(&release, Duration::from_millis(2));
+        h.core.ingest_report(&release, Duration::from_millis(460));
         assert!(!h.core.held()[DPI_CONTROL], "{transport:?}");
+        h.core.tick(Duration::from_millis(861));
+        assert!(h.core.group_select_active(Duration::from_millis(861)));
+        assert!(h.sink.lock().unwrap().events.is_empty());
         assert!(h.sink.lock().unwrap().pressed().is_empty(), "{transport:?}");
     }
 }
