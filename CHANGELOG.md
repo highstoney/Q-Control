@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased — Cluster Library
+- Prominent cluster chooser to select, rename or add optional clusters, up to 12.
+  Only Cluster 1 exists by default; each additional cluster starts with twelve
+  blank groups. Existing mappings and colors migrate losslessly to schema 5.
+- Triple-tap DPI to cycle existing clusters; with only one cluster, show its
+  current group. Single-tap and held DPI side-button selectors continue to work
+  within the selected cluster.
+- Dedicated typed cluster actions and named target picker in the button editor.
+- Legacy layers retained under Advanced; per-cluster active group and selected
+  cluster persisted. Existing group colors and Main red accent preserved.
+
 ## Unreleased — interface and group selection
 
 - Original Q-Control logo in the native window, refined Ivory Atelier palette,

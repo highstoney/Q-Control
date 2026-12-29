@@ -5,7 +5,7 @@
 //! fake detectors, fake control backends and fake key sinks, so no automated run
 //! ever opens a real device or `/dev/uinput`.
 
-use crate::action::{Action, GroupAction, LayerAction, ProfileAction, SessionAction};
+use crate::action::{Action, GroupAction, ClusterAction, LayerAction, ProfileAction, SessionAction};
 use crate::detect::{Detection, UsbMatch};
 use crate::input::{SideDecoder, SideEvent, Transport};
 use crate::keymap::KeyChord;
@@ -30,6 +30,8 @@ pub const EVENT_LOG_LIMIT: usize = 500;
 /// A continuous DPI hold shows the current group.
 pub const DPI_GROUP_HOLD: Duration = Duration::from_secs(3);
 pub const GROUP_SELECT_WINDOW: Duration = Duration::from_secs(3);
+const DPI_TAP_MAX:Duration=Duration::from_millis(400);
+const DPI_TRIPLE_WINDOW:Duration=Duration::from_millis(1200);
 
 /// Delay before the first automatic-session retry; it doubles after each
 /// consecutive failure up to [`AUTO_RETRY_MAX`]. Retries are scheduled on the
@@ -180,6 +182,9 @@ pub struct AppCore {
     /// DPI gesture: physical modifier and bounded tap-to-select Cluster 1 mode.
     dpi_pressed_at: Option<Duration>,
     dpi_hold_fired: bool,
+    dpi_taps:u8,
+    dpi_first_tap:Option<Duration>,
+    dpi_last_release:Option<Duration>,
     group_select_until: Option<Duration>,
     group_osd_seq: u64,
     dpi_consumed: bool,
@@ -255,6 +260,9 @@ impl AppCore {
             recent_press: [None; CONTROL_COUNT],
             dpi_pressed_at: None,
             dpi_hold_fired: false,
+            dpi_taps:0,
+            dpi_first_tap:None,
+            dpi_last_release:None,
             group_select_until: None,
             group_osd_seq: 0,
             dpi_consumed:false,
@@ -308,9 +316,9 @@ impl AppCore {
                 }
             }
         }
-        let mut initial = core.profile.clone();
-        initial.name = AUTOSAVE_PROFILE.to_string();
-        core.last_saved_profile = serde_json::to_string(&initial).ok();
+        // Persist schema migration on the first regular autosave, even when
+        // the old profile already has all twelve groups.
+        core.last_saved_profile = None;
         core.profile.ensure_cluster_one();
         core
     }
@@ -479,25 +487,28 @@ impl AppCore {
 
     /// Expire the tap selector and display the current group on a continuous hold.
     fn check_dpi_hold(&mut self, now: Duration) {
-        if self.group_select_until.is_some_and(|t| now >= t) {self.group_select_until=None;self.log(EventKind::Profile,"Cluster 1 selection cancelled (timeout)");}
+        if self.group_select_until.is_some_and(|t| now >= t) {self.cancel_group_selection();self.log(EventKind::Profile,"Group selection cancelled (timeout)");}
         if self.dpi_pressed_at.is_some_and(|t|now.saturating_sub(t)>=DPI_GROUP_HOLD) && !self.dpi_consumed && !self.dpi_hold_fired && self.decoder.stats().last_mask.is_some_and(|mask|mask & (1 << DPI_CONTROL) != 0) {
             self.dpi_hold_fired=true;
+            self.cancel_group_selection();
             self.show_group_osd();
-            self.log(EventKind::Profile,"Cluster 1 current group displayed");
+            self.log(EventKind::Profile,"Current cluster and group displayed");
         }
     }
 
     pub fn group_osd_seq(&self)->u64 {self.group_osd_seq}
     pub fn group_osd_text(&self)->String {
-        if self.group_select_active(self.now) {return "Cluster 1 · Select group\nPress B1–B12 within 3 seconds".into();}
+        let cluster=self.profile.cluster_name(self.profile.active_cluster());
+        if self.group_select_active(self.now) {return format!("{cluster} · Select group\nPress B1–B12 within 3 seconds");}
         let n=self.active_group();let name=&self.profile.group(n).name;
-        format!("Cluster 1 · {} / 12\n{}",n+1,name)
+        format!("{cluster} · {} / 12\n{}",n+1,name)
     }
     fn show_group_osd(&mut self){self.group_osd_seq=self.group_osd_seq.wrapping_add(1);}
 
     pub fn group_select_active(&self, now: Duration) -> bool { self.group_select_until.is_some_and(|t| now < t) }
 
-    pub fn cancel_group_selection(&mut self) { self.group_select_until=None; }
+    fn reset_dpi_taps(&mut self){self.dpi_taps=0;self.dpi_first_tap=None;self.dpi_last_release=None;}
+    pub fn cancel_group_selection(&mut self) { self.group_select_until=None;self.reset_dpi_taps(); }
 
     pub fn dpi_hold_fraction(&self, now: Duration) -> Option<f32> {
         self.group_select_until.map(|t|(t.saturating_sub(now).as_secs_f32()/GROUP_SELECT_WINDOW.as_secs_f32()).clamp(0.,1.)).or_else(|| {
@@ -980,11 +991,30 @@ impl AppCore {
     }
 
     fn finish_dpi_gesture(&mut self) {
-        let was_pressed=self.dpi_pressed_at.take().is_some();
-        if was_pressed && !self.dpi_consumed && !self.dpi_hold_fired {
-            self.group_select_until=Some(self.now+GROUP_SELECT_WINDOW);
-            self.show_group_osd();
-            self.log(EventKind::Profile,"Cluster 1: press side button 1–12 to select a group");
+        let start=self.dpi_pressed_at.take();
+        if let Some(start)=start.filter(|_|!self.dpi_consumed&&!self.dpi_hold_fired) {
+            let short=self.now.saturating_sub(start)<=DPI_TAP_MAX;
+            let within=self.dpi_first_tap.is_some_and(|first|self.now.saturating_sub(first)<=DPI_TRIPLE_WINDOW);
+            if short && self.dpi_taps>0 && within {
+                self.dpi_taps+=1;self.dpi_last_release=Some(self.now);
+                if self.dpi_taps>=3 {
+                    self.cancel_group_selection();
+                    self.cycle_cluster();
+                } else {
+                    self.group_select_until=None;
+                }
+            } else if self.dpi_taps==0 {
+                // A standalone short tap arms the group selector; only rapid taps
+                // count towards the cluster gesture.
+                if short {self.dpi_taps=1;self.dpi_first_tap=Some(start);self.dpi_last_release=Some(self.now);}
+                self.group_select_until=Some(self.now+GROUP_SELECT_WINDOW);
+                self.show_group_osd();
+                self.log(EventKind::Profile,"Press side button 1–12 to select a group in the active cluster");
+            } else {
+                self.cancel_group_selection();
+            }
+        } else if start.is_some() {
+            self.reset_dpi_taps();
         }
         self.dpi_consumed=false;self.dpi_hold_fired=false;
     }
@@ -1009,8 +1039,14 @@ impl AppCore {
                     }
                     if index == DPI_CONTROL {
                         self.dpi_pressed_at=Some(self.now);self.dpi_hold_fired=false;self.dpi_consumed=false;
+                        let rapid=self.dpi_last_release.is_some_and(|last|self.now.saturating_sub(last)<=DPI_TAP_MAX)
+                            && self.dpi_first_tap.is_some_and(|first|self.now.saturating_sub(first)<=DPI_TRIPLE_WINDOW);
                         if self.group_select_active(self.now) {
-                            self.cancel_group_selection();self.dpi_consumed=true;self.log(EventKind::Profile,"Cluster 1 selection cancelled");
+                            self.group_select_until=None;
+                            if !rapid {self.reset_dpi_taps();self.dpi_consumed=true;}
+                            self.log(EventKind::Profile,"Group selection cancelled");
+                        } else if !rapid {
+                            self.reset_dpi_taps();
                         }
                         continue;
                     }
@@ -1051,6 +1087,7 @@ impl AppCore {
                         Some(Action::Key(chord)) => self.press_chord(index, &chord),
                         Some(Action::Session(action)) => self.arm_session_hold(index, action),
                         Some(Action::Group(action)) => self.apply_group_action(action),
+                        Some(Action::Cluster(action)) => self.apply_cluster_action(action),
                         Some(Action::Layer(action)) => {
                             if index < CONTROL_COUNT {
                                 self.apply_layer_action(index, action);
@@ -1308,6 +1345,14 @@ impl AppCore {
                 self.switch_group(previous);
             }
             GroupAction::Activate(index) => self.switch_group(index as usize),
+        }
+    }
+
+    fn apply_cluster_action(&mut self,action:ClusterAction) {
+        match action {
+            ClusterAction::Next=>{self.cycle_cluster();},
+            ClusterAction::Previous=>{let previous=(self.active_cluster()+self.profile.cluster_count()-1)%self.profile.cluster_count();self.switch_cluster(previous);},
+            ClusterAction::Activate(index)=>{self.switch_cluster(index as usize);}
         }
     }
 
@@ -1932,6 +1977,22 @@ impl AppCore {
         );
     }
 
+    pub fn active_cluster(&self)->usize {self.profile.active_cluster()}
+    pub fn add_cluster(&mut self)->Result<usize,String>{self.profile.add_cluster().map_err(|e|e.to_string())}
+    pub fn rename_cluster(&mut self,index:usize,name:&str)->Result<(),String>{self.profile.rename_cluster(index,name).map_err(|e|e.to_string())}
+    pub fn cycle_cluster(&mut self)->usize {
+        let next=(self.active_cluster()+1)%self.profile.cluster_count();
+        if next==self.active_cluster(){self.cancel_group_selection();self.show_group_osd();}else{self.switch_cluster(next);}next
+    }
+    pub fn switch_cluster(&mut self,index:usize) {
+        if self.profile.switch_cluster(index) {
+            self.cancel_runtime_overrides();
+            self.layer_hold=0;self.layer_toggle=0;self.held_layer_by_control=[None;CONTROL_COUNT];
+            let side=self.profile.lighting.side;
+            self.after_context_switch(self.active_group(),side);
+        }
+    }
+
     /// Switch groups. Held chords are released first, and only the side zone
     /// colour is requested; the logo colour is preserved.
     pub fn switch_group(&mut self, index: usize) {
@@ -1949,18 +2010,21 @@ impl AppCore {
     }
 
     fn after_group_switch(&mut self, index: usize) {
+        let color=self.profile.group(index).color;self.after_context_switch(index,color);
+    }
+
+    fn after_context_switch(&mut self,index:usize,color:Rgb) {
         self.show_group_osd();
         if self.output_enabled {
             self.release_all_output();
         }
-        let color = self.profile.group(index).color;
         let name = self.profile.group(index).name.clone();
         self.profile.lighting.side = color;
         self.log(
             EventKind::Profile,
             format!(
-                "shortcut group {} '{name}' active; side colour {} (logo preserved)",
-                index + 1,
+                "{} · shortcut group {} '{name}' active; side colour {} (logo preserved)",
+                self.profile.cluster_name(self.active_cluster()),index + 1,
                 color.hex()
             ),
         );
@@ -2625,6 +2689,73 @@ mod tests {
         assert!(!h.core.group_select_active(Duration::from_millis(1000)));
         assert!(h.sink.lock().unwrap().events.is_empty());
     }
+    #[test]
+    fn dpi_triple_tap_single_cluster_shows_group_without_creating_cluster() {
+        let mut h=harness(Some(device(Transport::Wired)),Duration::ZERO);
+        h.core.set_output_enabled(true).unwrap();h.core.switch_group(10);
+        let seq=h.core.group_osd_seq();
+        for t in [10,110,210] {
+            dpi_report(Transport::Wired,true,Duration::from_millis(t),&mut h.core);
+            dpi_report(Transport::Wired,false,Duration::from_millis(t+25),&mut h.core);
+        }
+        assert_eq!(h.core.profile().cluster_count(),1);assert_eq!(h.core.active_cluster(),0);assert_eq!(h.core.active_group(),10);
+        assert!(h.core.group_osd_seq()>seq);assert!(!h.core.group_select_active(Duration::from_millis(250)));
+        assert!(h.sink.lock().unwrap().events.is_empty());
+    }
+    #[test]
+    fn dpi_triple_tap_cycles_actual_clusters_without_mapping() {
+        for transport in [Transport::Wired,Transport::Wireless] {
+            let mut h=harness(Some(device(transport)),Duration::ZERO);
+            h.core.set_action(DPI_CONTROL,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+            h.core.set_output_enabled(true).unwrap();h.core.switch_group(10);
+            assert_eq!(h.core.profile().cluster_count(),1);
+            assert_eq!(h.core.add_cluster().unwrap(),1);assert_eq!(h.core.add_cluster().unwrap(),2);
+            let extra=h.core.add_cluster().unwrap();assert_eq!(extra,3);
+            for (base,expect) in [(0,1),(2000,2),(4000,3),(6000,0)] {
+                for t in [10,110,210] {
+                    dpi_report(transport,true,Duration::from_millis(base+t),&mut h.core);
+                    dpi_report(transport,false,Duration::from_millis(base+t+25),&mut h.core);
+                }
+                assert_eq!(h.core.active_cluster(),expect);
+                assert!(!h.core.group_select_active(Duration::from_millis(base+250)));
+                assert!(h.sink.lock().unwrap().events.is_empty());
+            }
+            assert_eq!(h.core.active_group(),10);
+            assert!(h.core.group_osd_text().contains("Cluster 1"));
+        }
+    }
+
+    #[test]
+    fn dpi_side_selection_resets_triple_tap_and_slow_taps_do_not_switch_cluster() {
+        let mut h=harness(Some(device(Transport::Wired)),Duration::ZERO);
+        h.core.set_output_enabled(true).unwrap();
+        for t in [10,600,1200] {
+            dpi_report(Transport::Wired,true,Duration::from_millis(t),&mut h.core);
+            dpi_report(Transport::Wired,false,Duration::from_millis(t+20),&mut h.core);
+        }
+        assert_eq!(h.core.active_cluster(),0);
+        // Select a group via armed first tap, then two fast taps must only cancel.
+        h.core.cancel_group_selection();
+        dpi_report(Transport::Wired,true,Duration::from_millis(2000),&mut h.core);
+        dpi_report(Transport::Wired,false,Duration::from_millis(2030),&mut h.core);
+        press(&mut h.core,2,false,Duration::from_millis(2050));release_report(&mut h.core,Duration::from_millis(2060));
+        for t in [2100,2200] {
+            dpi_report(Transport::Wired,true,Duration::from_millis(t),&mut h.core);
+            dpi_report(Transport::Wired,false,Duration::from_millis(t+20),&mut h.core);
+        }
+        assert_eq!(h.core.active_cluster(),0);assert_eq!(h.core.active_group(),2);
+        assert!(h.sink.lock().unwrap().events.is_empty());
+    }
+    #[test]
+    fn typed_cluster_action_switches_without_key_output() {
+        let mut h=harness(Some(device(Transport::Wired)),Duration::ZERO);
+        h.core.set_output_enabled(true).unwrap();
+        h.core.add_cluster().unwrap();h.core.add_cluster().unwrap();
+        h.core.set_action(0,Some(Action::parse("Cluster:3").unwrap()));
+        press(&mut h.core,0,false,Duration::from_millis(10));release_report(&mut h.core,Duration::from_millis(20));
+        assert_eq!(h.core.active_cluster(),2);assert!(h.sink.lock().unwrap().events.is_empty());
+    }
+
     #[test]
     fn dpi_selection_timeout_cancel_and_group_twelve() {
         let mut h=harness(Some(device(Transport::Wireless)),Duration::ZERO);

@@ -19,6 +19,10 @@ pub enum GroupAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ClusterAction { Next, Previous, Activate(u8) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LayerAction {
     Hold(u8),
     Toggle(u8),
@@ -50,6 +54,7 @@ impl SessionAction {
 pub enum Action {
     Key(KeyChord),
     Group(GroupAction),
+    Cluster(ClusterAction),
     Layer(LayerAction),
     Profile(ProfileAction),
     /// Launch an application: exact argv, no shell, no interpolation.
@@ -122,6 +127,18 @@ impl Action {
             };
             return Ok(Self::Group(action));
         }
+        if let Some(rest)=lower.strip_prefix("cluster:") {
+            let action=match rest.trim() {
+                "next"|"+" => ClusterAction::Next,
+                "prev"|"previous"|"-" => ClusterAction::Previous,
+                other => {
+                    let n:u8=other.parse().map_err(|_|ActionError::Invalid("invalid cluster".into()))?;
+                    if !(1..=crate::profile::MAX_CLUSTERS as u8).contains(&n) {return Err(ActionError::Invalid(format!("cluster must be 1..{}",crate::profile::MAX_CLUSTERS)));}
+                    ClusterAction::Activate(n-1)
+                }
+            };
+            return Ok(Self::Cluster(action));
+        }
         if let Some(rest) = lower.strip_prefix("layer:") {
             let rest = rest.trim();
             let (verb, number) = if let Some(number) = rest.strip_prefix("hold") {
@@ -190,6 +207,7 @@ impl Action {
                 .validate()
                 .map_err(|e| ActionError::Invalid(e.to_string()))?;
         }
+        if let Self::Cluster(ClusterAction::Activate(n))=self {if *n as usize>=crate::profile::MAX_CLUSTERS{return Err(ActionError::Invalid("cluster index out of bounds".into()));}}
         Ok(())
     }
 
@@ -219,6 +237,9 @@ impl Action {
             Self::Group(GroupAction::Next) => "GROUP +".into(),
             Self::Group(GroupAction::Previous) => "GROUP -".into(),
             Self::Group(GroupAction::Activate(n)) => format!("GROUP {}", n + 1),
+            Self::Cluster(ClusterAction::Next) => "CLUSTER +".into(),
+            Self::Cluster(ClusterAction::Previous) => "CLUSTER -".into(),
+            Self::Cluster(ClusterAction::Activate(n)) => format!("CLUSTER {}",n+1),
             Self::Layer(LayerAction::Hold(n)) => format!("HOLD L{}", n + 1),
             Self::Layer(LayerAction::Toggle(n)) => format!("TOGGLE L{}", n + 1),
             Self::Profile(ProfileAction::Next) => "PROFILE +".into(),
@@ -252,6 +273,9 @@ impl std::fmt::Display for Action {
             Self::Group(GroupAction::Next) => f.write_str("Group:Next"),
             Self::Group(GroupAction::Previous) => f.write_str("Group:Prev"),
             Self::Group(GroupAction::Activate(n)) => write!(f, "Group:{}", n + 1),
+            Self::Cluster(ClusterAction::Next) => f.write_str("Cluster:Next"),
+            Self::Cluster(ClusterAction::Previous) => f.write_str("Cluster:Prev"),
+            Self::Cluster(ClusterAction::Activate(n)) => write!(f,"Cluster:{}",n+1),
             Self::Layer(LayerAction::Hold(n)) => write!(f, "Layer:Hold {}", n + 1),
             Self::Layer(LayerAction::Toggle(n)) => write!(f, "Layer:Toggle {}", n + 1),
             Self::Profile(ProfileAction::Next) => f.write_str("Profile:Next"),

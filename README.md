@@ -15,12 +15,14 @@ requiring Windows or iCUE.
 ## Features
 
 - Twelve configurable side buttons and a dedicated DPI group selector.
-- Cluster 1 provides twelve named shortcut groups, each with its own side-zone color.
+- Cluster 1 is the only default cluster, with twelve named shortcut groups and
+  individual side-zone colors. Add or rename further clusters in Cluster Library
+  when needed (up to twelve, twelve groups each).
 - Refined native interface with the original Q-Control icon, clearer group names,
   accessible controls and light/dark theme choices. Twelve distinct
   navigation colors differentiate groups; Main keeps red. These UI accents do
   not overwrite your device lighting colors.
-- Temporary layers, profiles, key combinations, shortcuts, and macros.
+- Temporary layers under Advanced, profiles, key combinations, shortcuts, and macros.
 - Searchable action picker, media controls, application launch actions, and
   app-specific microphone controls for Discord and ChatGPT (where supported).
 - Interactive lighting preview, independent logo and shared side-zone colors,
@@ -67,15 +69,30 @@ The app can run with detection disabled using `q-control --no-detect`.
 4. Save an Advanced color override and preview the shared side zone.
 5. Your settings are saved locally; the app can stay running in the tray.
 
-### Group shortcuts
+### Cluster Library and group shortcuts
+
+Click **Cluster Library** to choose, rename, or add a cluster. Only Cluster 1
+exists by default; newly added clusters contain twelve blank groups. The app
+remembers the last selected cluster and the active group in each cluster.
+
+A triple-tap of DPI (three rapid taps) cycles the existing clusters. When
+only one cluster exists, it shows the current group instead. The action picker
+also provides a Clusters category for assigning Next, Previous, or a specific
+cluster to a side button. Cluster changes release held mapped keys and do not
+launch applications. Group selection stays within the current cluster.
+
 
 - Tap DPI once, then press B1–B12 within three seconds to select that group.
 - Alternatively, hold DPI and press a side button for immediate group selection.
-- Hold DPI alone for three seconds to show your current group's name and number.
+- Hold DPI alone for three seconds to show your current cluster and group name/number.
 - Tap DPI again while selection is armed, press Escape in the group editor, or wait
-  for the timeout to cancel. Selection gestures do not emit button mappings.
+  for the timeout to cancel. A third rapid tap cycles clusters. Selector gestures
+  do not emit button mappings.
 
-Previous group records are retained; new group slots initially have no bindings.
+Schema-4 profiles migrate to schema 5 without losing previous group records,
+layer bindings, active group, or device lighting. New clusters are created only
+by explicit user action. Keep a backup before using an older release, because
+schema-5 profiles are not compatible with versions that only read schema 4.
 The legacy DPI-button assignment is retained in the profile format but DPI is
 reserved for the group selector. Group selection does not modify the logo color.
 

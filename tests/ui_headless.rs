@@ -248,6 +248,27 @@ fn all_thirteen_tiles_fit_and_are_clickable_at_both_sizes() {
 }
 
 #[test]
+fn cluster_popup_adds_only_on_request_and_selects_without_losing_groups() {
+    let mut h=Harness::new(true,(1040.,720.));
+    h.app.core_mut().set_action(0,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+    h.frame(Vec::new());
+    assert!(h.app.layout().layer_buttons.iter().all(Option::is_none));
+    assert_eq!(h.app.core_mut().profile().cluster_count(),1);
+    let menu=h.app.layout().cluster_menu.expect("cluster chooser").center();
+    h.click(menu);h.frame(Vec::new());
+    assert_eq!(h.app.layout().cluster_rows.len(),1);
+    h.click(h.app.layout().add_cluster_button.expect("add cluster").center());
+    assert_eq!(h.app.core_mut().profile().cluster_count(),2);
+    assert_eq!(h.app.core_mut().active_cluster(),1);
+    assert!(h.app.core_mut().profile().groups.iter().all(|g|g.bindings.iter().all(Option::is_none)));
+    assert_eq!(h.app.mapping(0),None);
+    h.click(h.app.layout().cluster_menu.expect("cluster chooser").center());h.frame(Vec::new());
+    h.click(h.app.layout().cluster_rows[0].center());
+    assert_eq!(h.app.core_mut().active_cluster(),0);
+    assert_eq!(h.app.mapping(0),Some(Action::Key(KeyChord::parse("F13").unwrap())));
+}
+
+#[test]
 fn group_switches_are_visible_and_clickable_at_both_sizes() {
     use q_control::profile::MAX_GROUPS;
     for size in [(1040.0, 720.0), (1320.0, 940.0)] {
@@ -435,7 +456,8 @@ fn quick_actions_and_layer_editing_through_the_ui() {
         Some(Action::Key(KeyChord::parse("MediaPlayPause").unwrap()))
     );
 
-    // Edit layer 1 from the context bar inside the overlay.
+    // Legacy layers remain accessible under Advanced.
+    h.click(h.app.layout().advanced_layers_button.expect("advanced layers").center());
     let layer = h.app.layout().layer_buttons[0].expect("layer 1 chip");
     h.click(layer.center());
     assert_eq!(h.app.editing_layer(), Some(0));
@@ -477,6 +499,7 @@ fn holding_a_layer_chip_peeks_without_retargeting_the_editor() {
     h.frame(Vec::new());
 
     // A quick click still toggles layer editing.
+    h.click(h.app.layout().advanced_layers_button.expect("advanced layers").center());
     let chip = h.app.layout().layer_buttons[0].expect("layer 1 chip").center();
     h.click(chip);
     assert_eq!(h.app.editing_layer(), Some(0));

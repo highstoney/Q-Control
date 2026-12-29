@@ -11,7 +11,7 @@ use crate::detect::path_status;
 use crate::input::Transport;
 use crate::keymap::Key;
 use crate::lighting::{LightingRequest, Rgb};
-use crate::profile::{ProfileStore, MAX_GROUPS, LAYER_COUNT};
+use crate::profile::{ProfileStore, MAX_GROUPS, LAYER_COUNT, MAX_CLUSTERS};
 use crate::runtime::{AppCore, EventKind};
 use crate::tray::{CloseDecision, RestartRequest, TrayAction, TrayShared};
 use crate::update::{self, CommandRunner, UpdatePlan};
@@ -530,6 +530,10 @@ pub struct UiLayout {
     pub filter_buttons: [Option<egui::Rect>; 4],
     pub group_buttons: [Option<egui::Rect>; MAX_GROUPS],
     pub group_labels:Vec<String>,
+    pub cluster_menu:Option<egui::Rect>,
+    pub cluster_rows:Vec<egui::Rect>,
+    pub add_cluster_button:Option<egui::Rect>,
+    pub advanced_layers_button:Option<egui::Rect>,
     pub add_group_button: Option<egui::Rect>,
     pub layer_buttons: [Option<egui::Rect>; LAYER_COUNT],
     /// Layer whose mappings are being previewed by holding its chip.
@@ -588,6 +592,7 @@ impl Default for UiLayout {
             filter_buttons: [None; 4],
             group_buttons: [None; MAX_GROUPS],
             group_labels:Vec::new(),
+            cluster_menu:None,cluster_rows:Vec::new(),add_cluster_button:None,advanced_layers_button:None,
             add_group_button: None,
             layer_buttons: [None; LAYER_COUNT],
             peek_layer: None,
@@ -698,6 +703,9 @@ pub struct QControlApp {
     group_rgb: Vec<[u8; 3]>,
     group_rename_target: Option<usize>,
     group_rename_draft: String,
+    cluster_rename_draft:Option<String>,
+    advanced_layers:bool,
+    last_cluster:usize,
     layout: UiLayout,
     themed: bool,
     brand_logo: Option<egui::TextureHandle>,
@@ -731,6 +739,7 @@ struct UpdateDialog {
 
 impl QControlApp {
     pub fn new(core: AppCore, read_strategy: ReadStrategy) -> Self {
+        let last_cluster=core.active_cluster();
         let lighting = core.requested_lighting();
         let profile_name = core.profile().name.clone();
         let profiles = core.list_profiles().unwrap_or_default();
@@ -782,6 +791,7 @@ impl QControlApp {
             group_rgb,
             group_rename_target: None,
             group_rename_draft: String::new(),
+            cluster_rename_draft:None,advanced_layers:false,last_cluster,
             layout: UiLayout::default(),
             themed: false,
             brand_logo: None,
@@ -1096,6 +1106,18 @@ impl QControlApp {
         self.editor_open = true;
     }
 
+    fn sync_cluster_context(&mut self) {
+        let cluster=self.core.active_cluster();
+        if self.last_cluster==cluster{return;}
+        self.last_cluster=cluster;
+        self.editor_open=false;self.picker_open=false;self.apps_open=false;self.capturing=false;
+        self.edit_layer=None;self.layer_press=None;self.selected_control=None;self.editor_input.clear();
+        // Undo/draft state is local to the old cluster; never edit a new cluster accidentally.
+        self.undo.clear();self.redo.clear();self.group_rename_target=None;self.cluster_rename_draft=None;
+        self.lighting_override_target=None;
+        self.sync_from_profile();
+    }
+
     fn sync_from_profile(&mut self) {
         if let Some(index) = self.selected_control {
             self.editor_input = self.mapping_string(index);
@@ -1129,6 +1151,7 @@ impl QControlApp {
     /// Draw the whole application into an existing egui root. Public so the
     /// headless UI tests can render without constructing an eframe window.
     pub fn draw_ui(&mut self, ui: &mut egui::Ui) {
+        self.sync_cluster_context();
         if !self.themed {
             apply_theme(ui.ctx());
             self.themed = true;
@@ -1599,6 +1622,34 @@ impl QControlApp {
     // Key assignments
     // ------------------------------------------------------------------
 
+    fn cluster_picker(&mut self,ui:&mut egui::Ui)->Option<usize> {
+        let active=self.core.active_cluster();
+        let names=self.core.profile().cluster_names.clone();
+        let mut target=None;
+        let menu=ui.add_sized(Vec2::new(142.,32.),egui::Button::new(RichText::new("Cluster Library").strong().size(13.0).color(pal().on_accent)).fill(pal().primary).stroke(Stroke::NONE).corner_radius(8.0));
+        egui::Popup::menu(&menu).show(|ui| {
+            ui.set_min_width(220.0);
+            section_label(ui,"Choose cluster");
+            for (index,name) in names.iter().enumerate() {
+                let row=ui.selectable_label(index==active,format!("{:02} · {}{}",index+1,name,if index==active{" · current"}else{""}));
+                self.layout.cluster_rows.push(row.rect);
+                if row.clicked(){target=Some(index);ui.close();}
+            }
+            ui.separator();
+            let add=ui.add_enabled(names.len()<MAX_CLUSTERS,egui::Button::new(RichText::new("+ Add Cluster · 12 blank groups").strong().color(pal().on_accent)).fill(pal().primary).corner_radius(7.0));
+            self.layout.add_cluster_button=Some(add.rect);
+            if add.clicked(){match self.core.add_cluster(){Ok(index)=>{target=Some(index);ui.close();},Err(e)=>self.set_status(false,e)}}
+            if ui.button("Rename current cluster…").clicked(){self.cluster_rename_draft=Some(names[active].clone());}
+            if let Some(mut draft)=self.cluster_rename_draft.take() {
+                ui.text_edit_singleline(&mut draft);
+                if ui.button("Save name").clicked(){match self.core.rename_cluster(active,&draft){Ok(())=>{self.set_status(true,"Cluster renamed");ui.close();},Err(e)=>{self.set_status(false,e);self.cluster_rename_draft=Some(draft);}}}
+                else if !ui.small_button("Cancel rename").clicked(){self.cluster_rename_draft=Some(draft);}
+            }
+        });
+        self.layout.cluster_menu=Some(menu.rect);
+        target
+    }
+
     fn group_bar(&mut self, ui: &mut egui::Ui) {
         if ui.input(|i|i.key_pressed(egui::Key::Escape)){self.core.cancel_group_selection();}
         let active = self.core.active_group();
@@ -1610,6 +1661,7 @@ impl QControlApp {
             .collect();
         let main_slot=groups.iter().position(|(name,_)|name.eq_ignore_ascii_case("main"));
         let mut clicked = None;
+        let mut cluster_clicked=None;
         let mut layer_clicked = None;
         let mut layer_peek: Option<(usize, egui::Rect)> = None;
         let editing_layer = self.edit_layer;
@@ -1619,9 +1671,14 @@ impl QControlApp {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y=4.0;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Cluster 1").strong().size(15.0).color(pal().ink));
-                ui.label(RichText::new(format!("12 groups · {} active",groups[active].0)).size(11.0).color(pal().muted));
+                cluster_clicked=self.cluster_picker(ui);
+                ui.label(RichText::new(self.core.profile().cluster_name(self.core.active_cluster())).strong().size(14.0).color(pal().ink));
+                ui.label(RichText::new(format!("{} / {} · {} active",self.core.active_cluster()+1,self.core.profile().cluster_count(),groups[active].0)).size(11.0).color(pal().muted));
                 ui.separator();
+                let advanced=ui.small_button(if self.advanced_layers{"Hide advanced layers"}else{"Advanced layers"});
+                self.layout.advanced_layers_button=Some(advanced.rect);
+                if advanced.clicked(){self.advanced_layers=!self.advanced_layers;}
+                if self.advanced_layers || editing_layer.is_some() || live_layer.is_some(){
                 section_label(ui, "Layers");
                 for index in 0..LAYER_COUNT {
                     let editing = editing_layer == Some(index);
@@ -1673,6 +1730,7 @@ impl QControlApp {
                             .color(pal().accent),
                     );
                 }
+                }
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("Manage groups").clicked(){self.tab=Tab::Profiles;}
@@ -1703,7 +1761,9 @@ impl QControlApp {
             self.layout.peek_layer = Some(layer);
             self.layer_peek_panel(ui, layer, anchor);
         }
-        if let Some(index) = clicked {
+        if let Some(index)=cluster_clicked {
+            self.core.switch_cluster(index);self.sync_cluster_context();
+        } else if let Some(index) = clicked {
             self.edit_layer = None;
             self.core.switch_group(index);
             self.sync_from_profile();
@@ -1790,9 +1850,11 @@ impl QControlApp {
             .collect();
         let mut clicked = None;
         let mut color_changed = None;
+        let mut cluster_clicked=None;
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 section_label(ui, "Manage groups");
+                cluster_clicked=self.cluster_picker(ui);
                 if ui.add_enabled(names.len()<MAX_GROUPS,egui::Button::new("+ Add group")).clicked(){ match self.core.add_group(){ Ok(index)=>{ self.core.switch_group(index);self.sync_from_profile(); },Err(e)=>self.set_status(false,e) } }
                 ui.label(
                     RichText::new("side zone only · logo preserved")
@@ -1833,6 +1895,7 @@ impl QControlApp {
                 ui.horizontal(|ui| { ui.label("Group name"); ui.text_edit_singleline(&mut self.group_rename_draft); if ui.button("Save name").clicked(){ match self.core.rename_group(index,&self.group_rename_draft){ Ok(())=>{self.group_rename_target=None;self.set_status(true,"Group renamed");},Err(e)=>self.set_status(false,e) } } if ui.small_button("Cancel").clicked(){self.group_rename_target=None;} });
             }
         });
+        if let Some(index)=cluster_clicked {self.core.switch_cluster(index);self.sync_cluster_context();return;}
         if let Some(index) = clicked {
             self.core.switch_group(index);
             self.sync_from_profile();
@@ -1858,7 +1921,7 @@ impl QControlApp {
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
                     self.dpi_tile(ui,now);
-                    ui.label(RichText::new("Tap/hold + B1–B12 · hold 3s for group").size(10.5).color(pal().muted));
+                    ui.label(RichText::new("Tap/hold + B1–B12 · triple tap: cluster").size(10.5).color(pal().muted));
                 });
             });
             ui.add_space(2.0);
@@ -2407,7 +2470,7 @@ impl QControlApp {
             self.select_control(index);
         }
         response.clone().on_hover_text(
-            "DPI · tap to arm for 3 seconds, or hold and press B1–B12. Hold DPI alone 3 seconds to show group. Tap again to cancel.",
+            "DPI · tap to arm for 3 seconds, or hold and press B1–B12. Hold DPI alone 3 seconds to show group. Tap again to cancel; three rapid taps cycle clusters.",
         );
         self.layout.tiles[index] = Some(rect);
     }
@@ -3019,8 +3082,8 @@ impl QControlApp {
         if index == DPI_CONTROL {
             ui.label(RichText::new("DPI · dedicated group selector").strong().size(18.0).color(pal().ink));
             ui.add_space(8.0);
-            ui.label("Tap DPI once, then press B1–B12 within three seconds. Or hold DPI and press a side button.");
-            ui.label("Hold DPI alone for three seconds to show the current group. A second tap cancels selection.");
+            ui.label("Tap DPI once, then press B1–B12 within three seconds. Or hold DPI and press a side button. Triple-tap to cycle clusters.");
+            ui.label("Hold DPI alone for three seconds to show the current group. A second tap cancels selection; three rapid taps cycle clusters.");
             ui.label(RichText::new("DPI is reserved for these gestures. Side-button bindings remain editable.").color(pal().muted));
             return;
         }
@@ -3172,7 +3235,7 @@ impl QControlApp {
         }
 
         ui.add_space(4.0);
-        let categories = ["Media", "Keyboard", "System", "Apps", "Macros", "Advanced"];
+        let categories = ["Media", "Keyboard", "System", "Apps", "Macros", "Clusters", "Advanced"];
         ui.horizontal_wrapped(|ui| {
             for cat in categories {
                 let selected = self.editor_category == Some(cat) || (self.editor_category.is_none() && cat == "Media");
@@ -3188,6 +3251,7 @@ impl QControlApp {
                 match active_cat {
                     "Apps" => { self.editor_apps_category(ui); }
                     "Macros" => { self.editor_macros_category(ui); }
+                    "Clusters" => { self.editor_clusters_category(ui); }
                     "Advanced" => { self.editor_advanced_category(ui, index); }
                     _ => { self.editor_action_category(ui, active_cat); }
                 }
@@ -3355,6 +3419,22 @@ impl QControlApp {
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Macro runs through the normal key-output engine. Cancelled on group/layer switch, stop, output off, or disconnect.").size(9.5).color(pal().muted));
+    }
+
+    fn editor_clusters_category(&mut self,ui:&mut egui::Ui) {
+        ui.label(RichText::new("Switch to a different cluster using this button.").size(11.).color(pal().muted));
+        ui.horizontal(|ui|{
+            if ui.button("Next cluster").clicked(){self.editor_input="Cluster:Next".into();self.editor_error=None;}
+            if ui.button("Previous cluster").clicked(){self.editor_input="Cluster:Prev".into();self.editor_error=None;}
+        });
+        let names=self.core.profile().cluster_names.clone();
+        egui::ComboBox::from_id_salt("cluster_action_target").selected_text("Choose target cluster…").show_ui(ui,|ui|{
+            for (index,name) in names.iter().enumerate(){
+                if ui.selectable_label(self.editor_input==format!("Cluster:{}",index+1),format!("{:02} · {}",index+1,name)).clicked(){
+                    self.editor_input=format!("Cluster:{}",index+1);self.editor_error=None;ui.close();
+                }
+            }
+        });
     }
 
     fn editor_advanced_category(&mut self, ui: &mut egui::Ui, _index: usize) {
@@ -5027,6 +5107,7 @@ impl eframe::App for QControlApp {
         let before = self.core.activity_seq();
         self.core.tick(now);
         self.core.poll_input();
+        self.sync_cluster_context();
         let after = self.core.activity_seq();
         let seq=self.core.group_osd_seq();
         if seq!=self.group_osd_seen {

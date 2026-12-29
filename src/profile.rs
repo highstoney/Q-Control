@@ -1,8 +1,9 @@
 //! Profile model and confined JSON storage.
 //!
-//! Schema 4 stores typed actions: three shortcut groups with twelve side-button
-//! bindings each, three optional layers, the active group, the separate DPI
-//! binding, an optional cycle shortcut and locally requested lighting colours.
+//! Schema 5 stores typed actions in optional twelve-group clusters, with one
+//! default cluster, three legacy layers, per-cluster active group and side colour,
+//! reserved DPI binding, optional cycle shortcut and requested lighting.
+//! Schema 4 profiles migrate into Cluster 1 without creating further clusters.
 //! Schema 3 profiles (key chords only) migrate into group 1 with every chord
 //! preserved as `Action::Key`; schema 2 (13 flat bindings) and schema 1 (12
 //! bindings, no lighting) migrate through the same chain. Nothing is written to
@@ -18,7 +19,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_V4: u32 = 4;
+pub const CLUSTER_COUNT: usize = 1; // only the existing default Cluster 1
+pub const MAX_CLUSTERS: usize = 12;
 pub const LEGACY_SCHEMA_VERSION: u32 = 1;
 pub const SCHEMA_V2: u32 = 2;
 pub const SCHEMA_V3: u32 = 3;
@@ -87,6 +91,24 @@ impl Layer {
     }
 }
 
+/// Stored inactive cluster. The live cluster remains in Profile.groups to
+/// preserve existing group APIs; exactly one inactive entry is None.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Cluster {
+    pub groups: Vec<ShortcutGroup>,
+    pub active_group: u8,
+    pub side: Rgb,
+}
+impl Cluster {
+    fn blank() -> Self {
+        Self {groups:(0..MAX_GROUPS).map(ShortcutGroup::default_at).collect(),active_group:0,side:DEFAULT_GROUP_COLORS[0]}
+    }
+}
+fn blank_inactive_clusters()->Vec<Option<Cluster>> {
+    (0..CLUSTER_COUNT).map(|i|if i==0 {None}else{Some(Cluster::blank())}).collect()
+}
+fn default_cluster_names()->Vec<String> {(1..=CLUSTER_COUNT).map(|i|format!("Cluster {i}")).collect()}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Profile {
     pub schema: u32,
@@ -94,6 +116,9 @@ pub struct Profile {
     pub groups: Vec<ShortcutGroup>,
     pub layers: [Layer; LAYER_COUNT],
     pub active_group: u8,
+    pub active_cluster: u8,
+    pub inactive_clusters: Vec<Option<Cluster>>,
+    pub cluster_names: Vec<String>,
     pub dpi_binding: Option<Action>,
     /// Control index that cycles groups on press, or `None`.
     pub cycle_control: Option<usize>,
@@ -115,9 +140,22 @@ struct RawProfile {
     #[serde(default)]
     active_group: Option<u8>,
     #[serde(default)]
+    active_cluster: Option<u8>,
+    #[serde(default)]
+    inactive_clusters: Option<Vec<Option<RawCluster>>>,
+    #[serde(default)]
+    cluster_names: Option<Vec<String>>,
+    #[serde(default)]
     dpi_binding: Option<serde_json::Value>,
     #[serde(default)]
     cycle_control: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RawCluster {
+    groups:Vec<RawGroup>,
+    active_group:u8,
+    side:Rgb,
 }
 
 #[derive(Deserialize)]
@@ -242,6 +280,9 @@ impl Profile {
             groups: (0..GROUP_COUNT).map(ShortcutGroup::default_at).collect(),
             layers: std::array::from_fn(Layer::default_at),
             active_group: 0,
+            active_cluster:0,
+            inactive_clusters:blank_inactive_clusters(),
+            cluster_names:default_cluster_names(),
             dpi_binding: None,
             cycle_control: None,
             lighting: LightingRequest::default(),
@@ -269,6 +310,17 @@ impl Profile {
                 self.active_group, self.groups.len()
             )));
         }
+        if !(CLUSTER_COUNT..=MAX_CLUSTERS).contains(&self.inactive_clusters.len()) || self.cluster_names.len()!=self.inactive_clusters.len() || self.active_cluster as usize>=self.inactive_clusters.len() {return Err(ProfileError::Invalid("invalid cluster list or active cluster".into()));}
+        for name in &self.cluster_names {validate_group_name(name)?;}
+        for (i,stored) in self.inactive_clusters.iter().enumerate() {
+            if i==self.active_cluster as usize {
+                if stored.is_some(){return Err(ProfileError::Invalid("active cluster must not be duplicated".into()));}
+            } else {
+                let c=stored.as_ref().ok_or_else(||ProfileError::Invalid("missing inactive cluster".into()))?;
+                if c.groups.len()!=MAX_GROUPS || c.active_group as usize>=c.groups.len(){return Err(ProfileError::Invalid("invalid inactive cluster groups".into()));}
+                for g in &c.groups {validate_group_name(&g.name)?;}
+            }
+        }
         if let Some(control) = self.cycle_control {
             if control >= CONTROL_COUNT {
                 return Err(ProfileError::Invalid(format!(
@@ -280,6 +332,30 @@ impl Profile {
     }
 
     pub fn ensure_cluster_one(&mut self) { while self.groups.len()<MAX_GROUPS { self.groups.push(ShortcutGroup::default_at(self.groups.len())); } }
+
+    pub fn active_cluster(&self)->usize {self.active_cluster as usize}
+    pub fn cluster_count(&self)->usize {self.cluster_names.len()}
+    pub fn cluster_name(&self,index:usize)->&str {self.cluster_names.get(index).map(String::as_str).unwrap_or("Cluster")}
+    pub fn add_cluster(&mut self)->Result<usize,ProfileError> {
+        if self.cluster_count()>=MAX_CLUSTERS{return Err(ProfileError::Invalid(format!("maximum {MAX_CLUSTERS} clusters")));}
+        let index=self.cluster_count();self.cluster_names.push(format!("Cluster {}",index+1));self.inactive_clusters.push(Some(Cluster::blank()));Ok(index)
+    }
+    pub fn rename_cluster(&mut self,index:usize,name:&str)->Result<(),ProfileError>{
+        let name=name.trim();validate_group_name(name)?;let target=self.cluster_names.get_mut(index).ok_or_else(||ProfileError::Invalid("cluster does not exist".into()))?;*target=name.to_string();Ok(())
+    }
+    pub fn switch_cluster(&mut self,index:usize)->bool {
+        if index>=self.inactive_clusters.len() || index==self.active_cluster(){return false;}
+        self.ensure_cluster_one();
+        let Some(next)=self.inactive_clusters[index].take() else {return false;};
+        let previous=self.active_cluster();
+        self.inactive_clusters[previous]=Some(Cluster{
+            groups:std::mem::replace(&mut self.groups,next.groups),
+            active_group:self.active_group,side:self.lighting.side,
+        });
+        self.active_cluster=index as u8;self.active_group=next.active_group;
+        self.lighting.side=next.side;
+        true
+    }
 
     pub fn add_group(&mut self) -> Result<usize, ProfileError> {
         if self.groups.len() >= MAX_GROUPS { return Err(ProfileError::Invalid(format!("maximum {MAX_GROUPS} groups per profile"))); }
@@ -420,7 +496,7 @@ impl Profile {
                     raw.cycle_control,
                 )
             }
-            SCHEMA_VERSION => {
+            SCHEMA_V4 | SCHEMA_VERSION => {
                 let raw_groups = raw.groups.ok_or_else(|| {
                     ProfileError::Invalid("schema 4 profile is missing groups".into())
                 })?;
@@ -447,12 +523,26 @@ impl Profile {
                 )))
             }
         };
+        let (active_cluster,inactive_clusters,cluster_names)=if raw.schema==SCHEMA_VERSION {
+            let active=raw.active_cluster.ok_or_else(||ProfileError::Invalid("schema 5 missing active cluster".into()))?;
+            let stored=raw.inactive_clusters.ok_or_else(||ProfileError::Invalid("schema 5 missing clusters".into()))?;
+            if !(CLUSTER_COUNT..=MAX_CLUSTERS).contains(&stored.len()){return Err(ProfileError::Invalid("invalid cluster count".into()));}
+            let mut parsed=Vec::with_capacity(stored.len());
+            for entry in stored {
+                parsed.push(match entry {Some(c)=>Some(Cluster{groups:read_groups(c.groups,false)?,active_group:c.active_group,side:c.side}),None=>None});
+            }
+            let names=raw.cluster_names.unwrap_or_else(default_cluster_names);
+            (active,parsed,names)
+        } else {(0,blank_inactive_clusters(),default_cluster_names())};
         let profile = Self {
             schema: SCHEMA_VERSION,
             name: raw.name,
             groups,
             layers,
             active_group,
+            active_cluster,
+            inactive_clusters,
+            cluster_names,
             dpi_binding,
             cycle_control,
             lighting,
@@ -707,7 +797,7 @@ mod tests {
             ]
         }"#;
         let profile: Profile = serde_json::from_str(json).expect("migrate");
-        assert_eq!(profile.schema, 4);
+        assert_eq!(profile.schema, SCHEMA_VERSION);
         assert_eq!(profile.active_group(), 0);
         assert_eq!(profile.binding(0), Some(key("Ctrl+F13")));
         assert_eq!(profile.binding(11), Some(key("F24")));
@@ -727,7 +817,7 @@ mod tests {
             "lighting": {"logo": "#010203", "side": "#040506"}
         }"##;
         let profile: Profile = serde_json::from_str(json).expect("migrate");
-        assert_eq!(profile.schema, 4);
+        assert_eq!(profile.schema, SCHEMA_VERSION);
         assert_eq!(profile.binding(0), Some(key("F13")));
         assert_eq!(profile.binding(DPI_CONTROL), Some(key("F24")));
         assert_eq!(profile.lighting.logo, Rgb::new(1, 2, 3));
@@ -750,7 +840,7 @@ mod tests {
             "lighting": {"logo": "#010203", "side": "#040506"}
         }"##;
         let profile: Profile = serde_json::from_str(json).expect("migrate");
-        assert_eq!(profile.schema, 4);
+        assert_eq!(profile.schema, SCHEMA_VERSION);
         assert_eq!(profile.active_group(), 1);
         assert_eq!(profile.binding(4), Some(key("F16")));
         assert_eq!(profile.binding(DPI_CONTROL), Some(key("F24")));
@@ -788,6 +878,37 @@ mod tests {
             loaded.layer_binding(1, 1),
             Some(Action::Layer(LayerAction::Toggle(1)))
         );
+    }
+
+    #[test]
+    fn schema4_cluster_migration_and_roundtrip_preserve_each_cluster() {
+        let mut p=Profile::empty("legacy");
+        p.ensure_cluster_one();
+        p.rename_group(10,"Main").unwrap();
+        p.group_mut(10).bindings[0]=Some(key("F13"));
+        p.set_active_group(10);
+        let mut raw=serde_json::to_value(&p).unwrap();raw["schema"]=4.into();
+        raw.as_object_mut().unwrap().remove("active_cluster");
+        raw.as_object_mut().unwrap().remove("inactive_clusters");
+        raw.as_object_mut().unwrap().remove("cluster_names");
+        let mut migrated:Profile=serde_json::from_value(raw).unwrap();
+        assert_eq!(migrated.groups,p.groups);assert_eq!(migrated.active_group(),10);
+        assert_eq!(migrated.cluster_count(),1);
+        // Additional clusters exist only after explicit user creation.
+        assert_eq!(migrated.add_cluster().unwrap(),1);assert_eq!(migrated.add_cluster().unwrap(),2);
+        assert!(migrated.switch_cluster(1));
+        assert_eq!(migrated.groups.len(),12);assert!(migrated.groups.iter().all(|g|g.bindings.iter().all(Option::is_none)));
+        migrated.group_mut(0).bindings[0]=Some(key("F14"));migrated.set_active_group(2);
+        assert!(migrated.switch_cluster(2));assert!(migrated.groups.iter().all(|g|g.bindings.iter().all(Option::is_none)));
+        assert!(migrated.switch_cluster(0));assert_eq!(migrated.groups,p.groups);assert_eq!(migrated.active_group(),10);
+        assert_eq!(migrated.cluster_count(),3);
+        let mut decoded:Profile=serde_json::from_str(&serde_json::to_string(&migrated).unwrap()).unwrap();
+        assert_eq!(decoded,migrated);assert!(decoded.switch_cluster(1));assert_eq!(decoded.active_group(),2);
+        assert_eq!(decoded.groups[0].bindings[0],Some(key("F14")));
+        assert!(!decoded.switch_cluster(3));
+        assert_eq!(decoded.add_cluster().unwrap(),3);decoded.rename_cluster(3,"Studio").unwrap();
+        assert!(decoded.switch_cluster(3));assert_eq!(decoded.cluster_name(3),"Studio");
+        assert!(decoded.groups.iter().all(|g|g.bindings.iter().all(Option::is_none)));
     }
 
     #[test]

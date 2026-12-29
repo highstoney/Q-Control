@@ -260,7 +260,7 @@ pub fn run() -> Result<usize, String> {
         r#"{"schema":1,"name":"legacy","bindings":[null,null,null,null,null,null,null,null,null,null,null,null]}"#,
     )
     .map_err(|e| e.to_string())?;
-    check!(legacy.schema == 4, "schema 1 profile migrates to 4");
+    check!(legacy.schema == crate::profile::SCHEMA_VERSION, "schema 1 profile migrates to current schema");
     check!(
         legacy.groups.len() == crate::profile::GROUP_COUNT,
         "migration gives three shortcut groups"
