@@ -80,3 +80,5 @@ impl Channel {
         }
     }
 }
+
+mod soundboard;

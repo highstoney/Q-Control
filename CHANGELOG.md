@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased — Local soundboard and compatibility diagnostics
+- Optional named Soundboard pad picker and Stop All, with search and fixed typed launch actions.
+- Pad labels refresh as names change; labels never become command arguments.
+- Recognize older wired Scimitar products and Wireless SE as diagnostic-only; no unsupported control commands are sent.
+
 ## Unreleased — Cluster Library
 - Prominent cluster chooser to select, rename or add optional clusters, up to 12.
   Only Cluster 1 exists by default; each additional cluster starts with twelve

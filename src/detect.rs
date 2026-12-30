@@ -450,6 +450,22 @@ pub fn detect(sysfs_root: &Path) -> Detection {
         if vid != CORSAIR_VID {
             continue;
         }
+        // Recognize older wired siblings without ever opening or issuing the
+        // Elite Wireless Bragi commands to incompatible hardware.
+        let legacy = match pid {
+            0x1b1e => Some("Scimitar RGB"),
+            0x1b3e => Some("Scimitar PRO RGB"),
+            0x1b8b => Some("Scimitar RGB ELITE"),
+            0x1be3 => Some("Scimitar RGB ELITE (revised wired)"),
+            0x2b22 => Some("Scimitar ELITE WIRELESS SE (cable)"),
+            0x2b00 => Some("Scimitar ELITE WIRELESS SE receiver"),
+            _ => None,
+        };
+        if let Some(model) = legacy {
+            detection.raw.push(format!("{model} ({vid:04x}:{pid:04x}) recognized; diagnostic only"));
+            detection.notes.push(format!("{model} needs a separate verified control backend. No USB control session was opened for this device."));
+            continue;
+        }
         match pid {
             SCIMITAR_PID if detection.wired.is_none() => {
                 detection.wired = inspect_device(
@@ -632,6 +648,23 @@ mod tests {
             .notes
             .iter()
             .any(|n| n.contains("2 hidraw nodes") && n.contains("refusing to guess")));
+    }
+
+    #[test]
+    fn legacy_scimitars_are_recognized_but_never_selected_for_bragi_writes() {
+        let tree = Tree::new();
+        for (i,pid) in ["1b1e","1b3e","1b8b","1be3","2b22","2b00"].into_iter().enumerate() {
+            let device=tree.device(&format!("1-{}",i+1),"1b1c",pid,1,(i+1) as u8);
+            let one=tree.interface(&device,1,&[0x01,0x81]);
+            let two=tree.interface(&device,2,&[0x82]);
+            tree.hidraw(&format!("hidraw{}",i*2),&one);
+            tree.hidraw(&format!("hidraw{}",i*2+1),&two);
+        }
+        let d=detect(&tree.root);
+        assert!(d.selected.is_none());
+        assert_eq!(d.raw.len(),6);
+        assert!(d.raw.iter().all(|line|line.contains("recognized; diagnostic only") && !line.contains("SECRET-SERIAL")));
+        assert!(d.notes.iter().all(|line|line.contains("separate verified control backend")));
     }
 
     #[test]

@@ -663,6 +663,9 @@ pub struct QControlApp {
     lighting_tab: usize,
     /// Category filter in the editor action picker.
     editor_category: Option<&'static str>,
+    soundboard_choices: Option<Vec<crate::soundboard::PadChoice>>,
+    soundboard_names: Vec<String>,
+    soundboard_refresh_at: Duration,
     /// Selected (group, button) for the Advanced override editor.
     lighting_override_target: Option<(usize, usize)>,
     lighting_override_rgb: [u8; 3],
@@ -764,6 +767,9 @@ impl QControlApp {
             macro_edit_index: None,
             lighting_tab: 0,
             editor_category: Some("Media"),
+            soundboard_choices: None,
+            soundboard_names: crate::soundboard::read_names(),
+            soundboard_refresh_at: Duration::ZERO,
             lighting_override_target: None,
             lighting_override_rgb: [0; 3],
             action_search: String::new(),
@@ -1028,12 +1034,31 @@ impl QControlApp {
         self.mapping(index).map(|a| a.to_string()).unwrap_or_default()
     }
 
+    fn action_label(&self, action: &Action) -> String {
+        if let Action::Launch(argv) = action {
+            if let Some(name) = crate::soundboard::named_label(argv, &self.soundboard_names) {
+                return name;
+            }
+        }
+        action.short_label()
+    }
+
+    fn refresh_soundboard_names(&mut self, now: Duration, force: bool) {
+        if force || now >= self.soundboard_refresh_at {
+            self.soundboard_names = crate::soundboard::read_names();
+            if force || self.soundboard_choices.is_some() || self.editor_category == Some("Soundboard") {
+                self.soundboard_choices = crate::soundboard::library(&self.soundboard_names);
+            }
+            self.soundboard_refresh_at = now.saturating_add(Duration::from_secs(2));
+        }
+    }
+
     /// Display the action the button actually performs for a global cycle override.
     pub fn tile_label(&self, index: usize) -> String {
         if index == DPI_CONTROL { return "Group selector".into(); }
         if self.core.profile().cycle_control == Some(index) { return "Switch groups".into(); }
         self.mapping(index)
-            .map(|a| a.short_label())
+            .map(|a| self.action_label(&a))
             .unwrap_or_else(|| "UNASSIGNED".into())
     }
 
@@ -1157,6 +1182,7 @@ impl QControlApp {
             self.themed = true;
         }
         let now = self.now();
+        self.refresh_soundboard_names(now, false);
         self.layout = UiLayout {
             screen: ui.max_rect(),
             ..UiLayout::default()
@@ -1823,7 +1849,7 @@ impl QControlApp {
                             for index in 0..crate::profile::GROUP_BINDING_COUNT {
                                 let (text, fg) = match self.core.layer_action(layer, index) {
                                     Some(action) => (
-                                        format!("B{}  {}", index + 1, action.short_label()),
+                                        format!("B{}  {}", index + 1, self.action_label(&action)),
                                         pal().ink,
                                     ),
                                     None => (format!("B{}  open", index + 1), pal().muted),
@@ -2027,7 +2053,7 @@ impl QControlApp {
             );
             let text = if self.core.profile().cycle_control == Some(index) { "Switch groups".into() } else { action
                 .as_ref()
-                .map(|action| action.to_string())
+                .map(|action| match action { Action::Launch(argv) => crate::soundboard::named_label(argv,&self.soundboard_names).unwrap_or_else(|| action.to_string()), _ => action.to_string() })
                 .unwrap_or_else(|| "unassigned".to_string()) };
             let mut job = egui::text::LayoutJob::simple_singleline(
                 text,
@@ -2174,7 +2200,7 @@ impl QControlApp {
                 format!(
                     "{} · {} · {}",
                     control_label(index),
-                    if mapping.is_empty() { "unassigned" } else { &mapping },
+                    self.tile_label(index),
                     context
                 ),
             )
@@ -2244,7 +2270,7 @@ impl QControlApp {
         }
         let chord = self.tile_label(index);
         let mut job = egui::text::LayoutJob::simple_singleline(
-            chord,
+            chord.clone(),
             FontId::proportional(11.5),
             chord_color,
         );
@@ -2294,9 +2320,10 @@ impl QControlApp {
         response
             .clone()
             .on_hover_text(format!(
-                "B{} · {}\n{}{}",
+                "B{} · {}\n{}\n{}{}",
                 index + 1,
                 context,
+                chord,
                 if mapping.is_empty() {
                     "Unassigned"
                 } else {
@@ -3168,11 +3195,12 @@ impl QControlApp {
         ui.add_space(10.0);
         section_label(ui, "Current binding");
         let assigned = self.mapping_string(index);
+        let assigned_label = self.tile_label(index);
         let cycle_override = self.core.profile().cycle_control == Some(index);
         Frame::NONE.fill(pal().surface_alt).corner_radius(8.0).inner_margin(Margin::same(8)).show(ui, |ui| {
             ui.label(RichText::new(control_label(index)).strong().size(12.0).color(pal().ink));
             if cycle_override { ui.label(RichText::new("Switch groups · global override").strong().color(pal().primary)); ui.label("Saved binding below is inactive until group cycling is changed in Settings."); }
-            ui.label(RichText::new(if assigned.is_empty() { "Unassigned".to_string() } else { assigned.clone() }).size(10.5).color(if assigned.is_empty() { pal().muted } else { pal().primary }));
+            ui.label(RichText::new(if assigned.is_empty() { "Unassigned".to_string() } else { assigned_label.clone() }).size(12.0).color(if assigned.is_empty() { pal().muted } else { pal().primary })).on_hover_text(assigned.clone());
             let status = if !self.core.output_enabled() { "Key output is OFF (preview only)" } else { "Output enabled" };
             ui.label(RichText::new(status).size(9.5).color(if self.core.output_enabled() { pal().muted } else { pal().error }));
         });
@@ -3213,7 +3241,7 @@ impl QControlApp {
                     ui.label(RichText::new("Favorites:").size(10.0).color(pal().muted));
                     self.layout.picker_pinned.clear();
                     for item in &pinned {
-                        let resp = ui.add(egui::Button::new(RichText::new(format!("★ {}", Action::parse(item).map(|a| a.short_label()).unwrap_or_else(|_| item.clone()))).size(10.0)).fill(pal().primary_dark).corner_radius(7.0));
+                        let resp = ui.add(egui::Button::new(RichText::new(format!("★ {}", Action::parse(item).map(|a| self.action_label(&a)).unwrap_or_else(|_| item.clone()))).size(10.0)).fill(pal().primary_dark).corner_radius(7.0));
                         self.layout.picker_pinned.push(resp.rect);
                         if resp.clicked() { self.editor_input = item.clone(); self.editor_error = None; self.remember_action(item); }
                         resp.context_menu(|ui| { if ui.button("Unpin").clicked() { self.toggle_pin(item); ui.close(); } });
@@ -3225,7 +3253,7 @@ impl QControlApp {
                     ui.label(RichText::new("Recent:").size(10.0).color(pal().muted));
                     self.layout.picker_recent.clear();
                     for item in &recents {
-                        let label = Action::parse(item).map(|a| a.short_label()).unwrap_or_else(|_| item.clone());
+                        let label = Action::parse(item).map(|a| self.action_label(&a)).unwrap_or_else(|_| item.clone());
                         let resp = ui.add(egui::Button::new(RichText::new(label).size(10.0)).fill(pal().surface_alt).corner_radius(7.0));
                         self.layout.picker_recent.push(resp.rect);
                         if resp.clicked() { self.editor_input = item.clone(); self.editor_error = None; }
@@ -3235,12 +3263,12 @@ impl QControlApp {
         }
 
         ui.add_space(4.0);
-        let categories = ["Media", "Keyboard", "System", "Apps", "Macros", "Clusters", "Advanced"];
+        let categories = ["Media", "Keyboard", "System", "Apps", "Soundboard", "Macros", "Clusters", "Advanced"];
         ui.horizontal_wrapped(|ui| {
             for cat in categories {
                 let selected = self.editor_category == Some(cat) || (self.editor_category.is_none() && cat == "Media");
                 let resp = ui.add(egui::Button::new(RichText::new(cat).size(10.5).color(if selected { pal().on_accent } else { pal().ink })).fill(if selected { pal().primary } else { pal().surface_alt }).corner_radius(7.0));
-                if resp.clicked() { self.editor_category = Some(cat); }
+                if resp.clicked() { self.editor_category = Some(cat); if cat == "Soundboard" { self.refresh_soundboard_names(self.now(), true); } }
             }
         });
         if self.editor_category.is_none() { self.editor_category = Some("Media"); }
@@ -3250,6 +3278,7 @@ impl QControlApp {
             ScrollArea::vertical().id_salt("editor_picker_scroll").auto_shrink([false, false]).max_height(200.0).show(ui, |ui| {
                 match active_cat {
                     "Apps" => { self.editor_apps_category(ui); }
+                    "Soundboard" => { self.editor_soundboard_category(ui); }
                     "Macros" => { self.editor_macros_category(ui); }
                     "Clusters" => { self.editor_clusters_category(ui); }
                     "Advanced" => { self.editor_advanced_category(ui, index); }
@@ -3262,7 +3291,7 @@ impl QControlApp {
         let parsed = Action::parse(&self.editor_input);
         section_label(ui, "Selected action");
         match &parsed {
-            Ok(action) => { ui.label(RichText::new(action.short_label()).strong().size(13.0).color(pal().ink)); ui.label(RichText::new(action.to_string()).monospace().size(10.5).color(pal().muted)); }
+            Ok(action) => { ui.label(RichText::new(self.action_label(&action)).strong().size(13.0).color(pal().ink)); ui.label(RichText::new(action.to_string()).monospace().size(10.5).color(pal().muted)); }
             Err(err) if !self.editor_input.trim().is_empty() => { ui.label(RichText::new(format!("Invalid: {err}")).size(10.5).color(pal().error)); }
             Err(_) => { ui.label(RichText::new("None (empty = unassigned). Pick an action or type in Advanced.").size(10.5).color(pal().muted)); }
         }
@@ -3273,7 +3302,7 @@ impl QControlApp {
         self.layout.editor_text = Some(response.rect);
         let parsed2 = Action::parse(&self.editor_input);
         let (preview, preview_color) = match &parsed2 {
-            Ok(action) => (format!("→ {}   {}", action.short_label(), action), pal().accent),
+            Ok(action) => (format!("→ {}   {}", self.action_label(&action), action), pal().accent),
             Err(error) if !self.editor_input.trim().is_empty() => (format!("✗ {error}"), pal().error),
             Err(_) => ("Empty - Apply clears this button.".to_string(), pal().muted),
         };
@@ -3343,6 +3372,33 @@ impl QControlApp {
             ui.add_space(2.0);
         }
         if let Some(item) = chosen { self.editor_input = item; self.remember_action(&self.editor_input.clone()); self.editor_error = None; }
+    }
+
+    fn editor_soundboard_category(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            section_label(ui, "Soundboard pads");
+            if ui.small_button("Refresh names").clicked() { self.refresh_soundboard_names(self.now(), true); }
+        });
+        let Some(choices) = self.soundboard_choices.clone() else {
+            ui.label(RichText::new("Soundboard is not installed. Open it or refresh after installing.").size(11.0).color(pal().muted));
+            return;
+        };
+        ui.label(RichText::new("Choose a pad, then Apply. The assigned button plays through Soundboard’s selected output.").size(10.0).color(pal().muted));
+        let query = self.action_search.trim().to_ascii_lowercase();
+        ui.horizontal_wrapped(|ui| {
+            for choice in choices {
+                if !query.is_empty() && !choice.label.to_ascii_lowercase().contains(&query) && !"soundboard".contains(&query) { continue; }
+                let selected = self.editor_input == choice.expression;
+                if ui.add(egui::Button::new(RichText::new(&choice.label).size(11.0)
+                    .color(if selected { pal().on_accent } else { pal().ink }))
+                    .fill(if selected { pal().primary } else { pal().surface_alt })
+                    .corner_radius(7.0).min_size(Vec2::new(105.0,28.0))).clicked() {
+                    self.editor_input = choice.expression.clone();
+                    self.remember_action(&choice.expression);
+                    self.editor_error = None;
+                }
+            }
+        });
     }
 
     fn editor_apps_category(&mut self, ui: &mut egui::Ui) {
@@ -3443,7 +3499,7 @@ impl QControlApp {
         let response = ui.add(TextEdit::singleline(&mut self.editor_input).hint_text("Ctrl+Shift+F13, Group:Next, Layer:1, Macro:...").desired_width(ui.available_width().min(420.0)));
         self.layout.editor_text = Some(response.rect);
         let parsed = Action::parse(&self.editor_input);
-        let (preview, preview_color) = match &parsed { Ok(action) => (format!("→ {}   {}", action.short_label(), action), pal().accent), Err(error) if !self.editor_input.trim().is_empty() => (format!("✗ {error}"), pal().error), Err(_) => ("Empty - Apply clears this button.".to_string(), pal().muted) };
+        let (preview, preview_color) = match &parsed { Ok(action) => (format!("→ {}   {}", self.action_label(&action), action), pal().accent), Err(error) if !self.editor_input.trim().is_empty() => (format!("✗ {error}"), pal().error), Err(_) => ("Empty - Apply clears this button.".to_string(), pal().muted) };
         ui.label(RichText::new(preview).size(10.5).color(preview_color));
         ui.add_space(6.0);
         ui.label(RichText::new("Special actions").size(10.0).color(pal().muted));
@@ -3620,7 +3676,7 @@ impl QControlApp {
                     "G{} · {}",
                     group + 1,
                     action
-                        .map(|a| a.short_label())
+                        .map(|a| self.action_label(&a))
                         .unwrap_or_else(|| "open".into())
                 );
                 if ui
@@ -3637,7 +3693,7 @@ impl QControlApp {
                     "L{} · {}",
                     layer + 1,
                     action
-                        .map(|a| a.short_label())
+                        .map(|a| self.action_label(&a))
                         .unwrap_or_else(|| "open".into())
                 );
                 if ui

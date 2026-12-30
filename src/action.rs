@@ -245,6 +245,7 @@ impl Action {
             Self::Profile(ProfileAction::Next) => "PROFILE +".into(),
             Self::Profile(ProfileAction::Previous) => "PROFILE -".into(),
             Self::Launch(argv) => {
+                if let Some(label) = crate::soundboard::short_label(argv) { return label; }
                 let program = argv
                     .first()
                     .map(|arg| {

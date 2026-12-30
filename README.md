@@ -25,6 +25,9 @@ requiring Windows or iCUE.
 - Temporary layers under Advanced, profiles, key combinations, shortcuts, and macros.
 - Searchable action picker, media controls, application launch actions, and
   app-specific microphone controls for Discord and ChatGPT (where supported).
+- Optional local Soundboard pad picker: reads pad names from the installed
+  `spiritus-soundboard` configuration, updates labels when pads are renamed,
+  and offers Stop All. The soundboard itself and sound files are not included.
 - Interactive lighting preview, independent logo and shared side-zone colors,
   plus temporary per-button color feedback on the shared side zone. Individual
   side LEDs are not independently controlled by Q-Control.
@@ -44,7 +47,9 @@ requiring Windows or iCUE.
 
 This is an early source release. It has been exercised on Linux/KDE and tested
 with mock backends; other distributions and desktops may need additional setup.
-No unsupported device IDs or mismatched paired-device identities are accepted.
+No unsupported device IDs or mismatched paired-device identities are accepted. Older wired
+Scimitar siblings and the Elite Wireless SE can be recognized for diagnostics
+only; they are not supported for control and no incompatible USB writes occur.
 
 ## Installation
 
