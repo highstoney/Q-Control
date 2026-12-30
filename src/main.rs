@@ -51,6 +51,9 @@ fn run() -> Result<(), String> {
     let mut selftest = false;
     let mut detect_once = false;
     let mut probe = false;
+    let mut legacy_ckb = false;
+    let mut legacy_status = false;
+    let mut legacy_selftest = false;
     let mut start_hidden = false;
     let mut read_strategy = ReadStrategy::InputReport;
 
@@ -66,6 +69,9 @@ fn run() -> Result<(), String> {
             "--selftest" => selftest = true,
             "--detect-once" => detect_once = true,
             "--probe" => probe = true,
+            "--legacy-ckb" => legacy_ckb = true,
+            "--legacy-ckb-status" => legacy_status = true,
+            "--legacy-ckb-selftest" => legacy_selftest = true,
             "--help" | "-h" => {
                 print_help();
                 return Ok(());
@@ -86,6 +92,16 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if legacy_selftest {
+        let n=q_control::legacy_ckb::selftest()?;
+        println!("LEGACY VIRTUAL SELFTEST OK ({n} checks; synthetic only; no hardware)");return Ok(());
+    }
+    if legacy_status {
+        let s=q_control::legacy_ckb::status();
+        println!("Legacy Scimitar 1b1c:1b8b: physical {}, daemon nodes {}, dedicated FIFO {}, RGB advertised {}, DPI reported {}\n{}",s.physical,s.daemon_nodes,s.notify_ready,s.rgb_reported,s.dpi_reported,s.reason);return Ok(());
+    }
+    if legacy_ckb && q_control::channel()==q_control::Channel::Dev {return Err("Legacy adapter is available only in the stable app; never open a second reader".into());}
+    if legacy_ckb && (probe || detect_once || no_detect) {return Err("--legacy-ckb is a separate opt-in mode; cannot combine with Bragi probe/detection flags".into());}
     if selftest {
         let checks = q_control::selftest::run()?;
         println!("SELFTEST OK ({checks} checks)");
@@ -160,13 +176,14 @@ fn run() -> Result<(), String> {
     let instance = match single_instance()? {
         Some(file) => file,
         None => {
+            if legacy_ckb {return Err("Quit the already running Q-Control before starting legacy mode".into());}
             q_control::ipc::request_show(q_control::channel().app_id())?;
             return Ok(());
         }
     };
 
     let deps = RuntimeDeps {
-        detector: Box::new(|| detect(Path::new("/sys"))),
+        detector: Box::new(move || if legacy_ckb { q_control::detect::Detection::default() } else { detect(Path::new("/sys")) }),
         control_factory: Box::new(move |device| {
             HidrawControl::open(device, read_strategy)
                 .map(|control| Box::new(control) as Box<dyn ScimitarControl>)
@@ -188,7 +205,8 @@ fn run() -> Result<(), String> {
         debounce: DEBOUNCE,
         auto_session: true,
     };
-    let core = AppCore::new(deps, !no_detect);
+    let mut core = AppCore::new(deps, !no_detect && !legacy_ckb);
+    if legacy_ckb { core.attach_legacy(q_control::legacy_ckb::Reader::open()?)?; }
 
     q_control::signals::install()
         .map_err(|e| format!("could not install SIGTERM/SIGINT handlers: {e}"))?;
@@ -306,6 +324,9 @@ Options:
   --no-detect                   Start with device detection disabled
   --detect-once                 Read-only sysfs enumeration and exit
   --probe                       GET-only control check (child PID, mode) and exit
+  --legacy-ckb                  Experimental wired 1b8b notification adapter (explicit setup; see LEGACY-CKB.md)
+  --legacy-ckb-status           Read-only exact 1b8b / ckb-next readiness
+  --legacy-ckb-selftest         Simulate exact legacy mouse without hardware or output
   --control-read=input|feature  How to read control responses (default: input)
   --selftest                    Run the headless self-test with fake backends
   --version, -V                 Print the version

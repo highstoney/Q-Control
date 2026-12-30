@@ -1419,6 +1419,7 @@ impl QControlApp {
 
     /// One-line connection state for the minimal layouts.
     fn connection_summary(&self) -> (String, bool) {
+        if self.core.legacy_mode(){return (if self.core.legacy_ready(){"Legacy · ckb-next (experimental)".into()}else{"Legacy · disconnected".into()},self.core.legacy_ready());}
         let wired = self.core.detection().wired.is_some();
         let wireless = self.core.detection().wireless.is_some();
         match self.core.selected().map(|device| device.transport) {
@@ -1487,6 +1488,8 @@ impl QControlApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (label, fg, bg) = if self.core.output_error().is_some() {
                     ("Needs setup".to_string(), pal().on_accent, pal().error)
+                } else if self.core.legacy_mode() {
+                    (if self.core.legacy_ready(){"Legacy · ckb-next (experimental)".into()}else{"Legacy · disconnected".into()},pal().on_accent,pal().primary)
                 } else {
                     match selected {
                         Some(Transport::Wired) => {
@@ -4417,7 +4420,7 @@ impl QControlApp {
                 self.sync_requested_lighting();
             }
         });
-        ui.label(RichText::new(if self.core.session_active() { "Apply uses the active session." } else { "Apply connects automatically when the Scimitar is available." }).size(10.5).color(pal().muted));
+        ui.label(RichText::new(if self.core.legacy_mode() { "Legacy adapter: lighting preview only. Use ckb-next for RGB and DPI settings." } else if self.core.session_active() { "Apply uses the active session." } else { "Apply connects automatically when the Scimitar is available." }).size(10.5).color(pal().muted));
     }
 
     // ------------------------------------------------------------------
@@ -4479,7 +4482,7 @@ impl QControlApp {
                 }
             } else if ui
                 .add_enabled(
-                    self.core.selected().is_some(),
+                    self.core.selected().is_some() || self.core.legacy_ready(),
                     egui::Button::new("Enable key output"),
                 )
                 .clicked()

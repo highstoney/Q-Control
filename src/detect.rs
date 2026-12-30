@@ -464,6 +464,7 @@ pub fn detect(sysfs_root: &Path) -> Detection {
         if let Some(model) = legacy {
             detection.raw.push(format!("{model} ({vid:04x}:{pid:04x}) recognized; diagnostic only"));
             detection.notes.push(format!("{model} needs a separate verified control backend. No USB control session was opened for this device."));
+            if pid==0x1b8b {detection.notes.push("For the exact 1b8b model, see LEGACY-CKB.md and --legacy-ckb-status; experimental external daemon input only, separate from Bragi.".into());}
             continue;
         }
         match pid {
@@ -664,7 +665,8 @@ mod tests {
         assert!(d.selected.is_none());
         assert_eq!(d.raw.len(),6);
         assert!(d.raw.iter().all(|line|line.contains("recognized; diagnostic only") && !line.contains("SECRET-SERIAL")));
-        assert!(d.notes.iter().all(|line|line.contains("separate verified control backend")));
+        assert_eq!(d.notes.iter().filter(|line|line.contains("separate verified control backend")).count(),6);
+        assert!(d.notes.iter().any(|line|line.contains("--legacy-ckb-status")));
     }
 
     #[test]

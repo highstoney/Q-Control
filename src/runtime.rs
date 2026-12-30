@@ -229,6 +229,10 @@ pub struct AppCore {
     /// shared side zone), if any.
     button_press_feedback: Option<ButtonPressFeedback>,
     events: VecDeque<UiEvent>,
+    legacy_reader: Option<crate::legacy_ckb::Reader>,
+    legacy_mode: bool,
+    legacy_ready: bool,
+    legacy_wait_release: bool,
     input_file: Option<File>,
     input_path: Option<PathBuf>,
     shutdown_requested: bool,
@@ -282,6 +286,10 @@ impl AppCore {
             macro_run: None,
             button_press_feedback: None,
             events: VecDeque::new(),
+            legacy_reader: None,
+            legacy_mode: false,
+            legacy_ready: false,
+            legacy_wait_release: false,
             input_file: None,
             input_path: None,
             shutdown_requested: false,
@@ -341,6 +349,31 @@ impl AppCore {
 
     pub fn selected(&self) -> Option<&UsbMatch> {
         self.selected.as_ref()
+    }
+
+    pub fn legacy_mode(&self)->bool { self.legacy_mode }
+    pub fn legacy_ready(&self)->bool { self.legacy_ready }
+    /// Explicit, mutually exclusive input adapter. The native USB detector and
+    /// control factory are not used in this mode. No ckb commands are written.
+    pub fn attach_legacy(&mut self,reader:crate::legacy_ckb::Reader)->Result<(),String> {
+        if self.selected.is_some()||self.session_active()||self.detection_enabled {return Err("Stop native USB detection before attaching legacy adapter".into())}
+        self.legacy_mode=true;self.legacy_ready=true;self.legacy_wait_release=false;self.legacy_reader=Some(reader);
+        self.decoder.connect(Transport::Wired);
+        self.set_output_enabled(true)?;
+        self.log(EventKind::Detection,"Experimental ckb-next 1b8b notification adapter ready; hardware RGB/DPI settings unavailable");
+        Ok(())
+    }
+    fn disconnect_legacy(&mut self,reason:&str) {
+        self.legacy_reader=None;self.legacy_ready=false;self.legacy_wait_release=false;
+        self.close_input_and_release();
+        let _=self.set_output_enabled(false);
+        self.log(EventKind::Warning,format!("Legacy input stopped: {reason}. Re-arm dedicated notification FIFO and relaunch in legacy mode."));
+    }
+    fn ingest_legacy_mask(&mut self,mask:u16,now:Duration) {
+        if !self.legacy_mode||!self.legacy_ready{return}
+        if !self.output_enabled {self.legacy_wait_release=mask!=0;return}
+        if self.legacy_wait_release {if mask==0{self.legacy_wait_release=false}return}
+        self.ingest_report(&crate::legacy_ckb::internal_report(mask),now);
     }
 
     pub fn session(&self) -> Option<&ControlSession> {
@@ -518,6 +551,7 @@ impl AppCore {
     }
 
     pub fn force_scan(&mut self) {
+        if self.legacy_mode {return;}
         let detection = (self.deps.detector)();
         self.next_scan = self.now + self.deps.scan_interval;
         self.apply_detection(detection);
@@ -736,6 +770,7 @@ impl AppCore {
     }
 
     pub fn set_detection_enabled(&mut self, enabled: bool) {
+        if self.legacy_mode {return;}
         if self.detection_enabled == enabled {
             return;
         }
@@ -927,6 +962,15 @@ impl AppCore {
 
     /// Read all currently available reports from interface 2 without blocking.
     pub fn poll_input(&mut self) {
+        if self.legacy_mode {
+            if let Some(reader)=self.legacy_reader.as_mut(){
+                match reader.poll(){
+                    Ok(masks)=>{for mask in masks{self.ingest_legacy_mask(mask,self.now);}},
+                    Err(e)=>self.disconnect_legacy(&e),
+                }
+            }
+            return;
+        }
         let mut file = self.input_file.take();
         let mut reports = Vec::new();
         let mut read_error = None;
@@ -1730,8 +1774,8 @@ impl AppCore {
             return Ok(());
         }
         if enabled {
-            if self.selected.is_none() {
-                return Err("no Scimitar detected".into());
+            if self.selected.is_none() && !self.legacy_ready {
+                return Err("no verified input device detected".into());
             }
             let sink = (self.deps.sink_factory)().map_err(|e| e.to_string())?;
             self.chords.set_sink(sink);
@@ -1748,6 +1792,7 @@ impl AppCore {
             let result = self.chords.set_enabled(false);
             self.chords.set_sink(Box::new(NullSink));
             self.output_enabled = false;
+            if self.legacy_mode {self.legacy_wait_release=self.decoder.stats().last_mask.is_some_and(|m|m!=0);self.close_input_and_release();self.decoder.connect(Transport::Wired);}
             self.cancel_runtime_overrides();
             self.log(
                 EventKind::Output,
@@ -1800,6 +1845,7 @@ impl AppCore {
     /// available, so applying never requires a manual session start. This
     /// touches only the volatile lighting resource.
     pub fn apply_lighting(&mut self, zones: [Rgb; 2]) -> Result<String, String> {
+        if self.legacy_mode{return Err("Legacy ckb-next mode: use ckb-next for RGB/DPI settings; Q-Control does not write them".into());}
         let now = self.now;
         // The applied colours become the profile's requested colours, so a
         // later reconnect restores exactly these zones from saved state;
@@ -2198,6 +2244,7 @@ impl AppCore {
             return;
         }
         self.clear_auto_retry();
+        self.legacy_reader=None;self.legacy_ready=false;
         self.cancel_runtime_overrides();
         if self.session_active() {
             let reason = self.shutdown_reason;
@@ -2894,6 +2941,53 @@ mod tests {
             h.sink.lock().unwrap().pressed().is_empty(),
             "DPI selector suppresses the legacy cycle shortcut"
         );
+    }
+
+    #[test]
+    fn exact_legacy_virtual_mouse_maps_all_buttons_dpi_and_disconnect() {
+        let mut h=harness(None,Duration::ZERO);
+        h.core.set_detection_enabled(false);
+        h.core.legacy_mode=true;h.core.legacy_ready=true;
+        h.core.decoder.connect(Transport::Wired);
+        h.core.set_output_enabled(true).unwrap();
+        let mut mouse=crate::legacy_ckb::VirtualMouse::default();
+        assert!(mouse.connect(0x1b1c,0x1b8b));
+        for n in 1..=12 {
+            h.core.set_action(n-1,Some(Action::Key(KeyChord::parse(&format!("F{}",n+12)).unwrap())));
+            let press=mouse.notification(&format!("key +thumb{n}")).unwrap();
+            h.core.ingest_legacy_mask(press,Duration::from_millis(n as u64*100));
+            assert_eq!(h.sink.lock().unwrap().pressed().len(),1);
+            let release=mouse.notification(&format!("key -thumb{n}")).unwrap();
+            h.core.ingest_legacy_mask(release,Duration::from_millis(n as u64*100+10));
+            h.core.tick(Duration::from_millis(n as u64*100+20));
+            assert!(h.sink.lock().unwrap().pressed().is_empty());
+        }
+        let mask=mouse.notification("key +dpiup").unwrap();
+        h.core.ingest_legacy_mask(mask,Duration::from_secs(2));
+        let mask=mouse.notification("key +thumb2").unwrap();
+        h.core.ingest_legacy_mask(mask,Duration::from_millis(2100));
+        assert_eq!(h.core.active_group(),1);
+        assert!(h.sink.lock().unwrap().pressed().is_empty());
+        h.core.disconnect_legacy("synthetic disconnect");
+        mouse.disconnect();
+        assert!(!h.core.output_enabled());assert!(!h.core.legacy_ready());
+        assert!(h.sink.lock().unwrap().pressed().is_empty());
+        assert!(h.core.selected().is_none());assert!(!h.core.session_active());
+        assert!(mouse.connect(0x1b1c,0x1b8b));
+        h.core.legacy_ready=true;h.core.decoder.connect(Transport::Wired);h.core.set_output_enabled(true).unwrap();
+        h.core.set_action(0,Some(Action::Key(KeyChord::parse("F13").unwrap())));
+        h.core.ingest_legacy_mask(mouse.notification("key +thumb1").unwrap(),Duration::from_secs(3));
+        assert_eq!(h.sink.lock().unwrap().pressed().len(),1);
+        h.core.set_output_enabled(false).unwrap();
+        h.core.set_output_enabled(true).unwrap();
+        h.core.ingest_legacy_mask(mouse.notification("key +thumb2").unwrap(),Duration::from_millis(3100));
+        assert!(h.sink.lock().unwrap().pressed().is_empty());
+        h.core.ingest_legacy_mask(mouse.notification("key -thumb1").unwrap(),Duration::from_millis(3200));
+        h.core.ingest_legacy_mask(mouse.notification("key -thumb2").unwrap(),Duration::from_millis(3300));
+        h.core.ingest_legacy_mask(mouse.notification("key +thumb1").unwrap(),Duration::from_millis(3400));
+        assert_eq!(h.sink.lock().unwrap().pressed().len(),1);
+        h.core.disconnect_legacy("synthetic second disconnect");
+        assert!(h.sink.lock().unwrap().pressed().is_empty());
     }
 
     #[test]

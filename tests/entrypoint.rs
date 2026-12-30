@@ -60,3 +60,10 @@ fn invalid_control_read_value_is_an_error() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("invalid --control-read"));
 }
+
+#[test]
+fn legacy_virtual_selftest_is_safe_entrypoint() {
+    let output=bin().arg("--legacy-ckb-selftest").output().expect("run virtual selftest");
+    assert!(output.status.success(), "{}",String::from_utf8_lossy(&output.stderr));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("LEGACY VIRTUAL SELFTEST OK"));
+}

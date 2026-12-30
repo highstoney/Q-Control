@@ -12,6 +12,7 @@ mod chatgpt;
 pub mod detect;
 pub mod eventlog;
 pub mod input;
+pub mod legacy_ckb;
 pub mod ipc;
 pub mod keymap;
 pub mod lighting;

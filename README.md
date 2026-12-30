@@ -43,13 +43,14 @@ requiring Windows or iCUE.
 | --- | --- | --- |
 | Corsair Scimitar RGB Elite Wireless, USB cable | `1b1c:1bdb` | Tested on the developer's hardware |
 | Corsair Slipstream receiver, paired with that mouse | `1b1c:1bdc` | Tested on the developer's hardware |
+| Corsair Scimitar RGB Elite, older wired | `1b1c:1b8b` | Experimental optional ckb-next input adapter; physical test pending ([setup](LEGACY-CKB.md)) |
 | Other models | — | Not supported / not verified |
 
 This is an early source release. It has been exercised on Linux/KDE and tested
 with mock backends; other distributions and desktops may need additional setup.
 No unsupported device IDs or mismatched paired-device identities are accepted. Older wired
 Scimitar siblings and the Elite Wireless SE can be recognized for diagnostics
-only; they are not supported for control and no incompatible USB writes occur.
+only; no incompatible USB writes occur. The exact older wired 1b8b has a separate opt-in external ckb-next notification adapter ([setup](LEGACY-CKB.md)); it is not native Bragi support.
 
 ## Installation
 
